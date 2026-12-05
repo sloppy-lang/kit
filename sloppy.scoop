@@ -1,0 +1,7 @@
+// The kit: what Gooey programs are drawn with, apart from the language's own `std/gooey`. `theme` is the look: sizes, motion and the
+// pieces made with them. `behave` is behaviour apart from any look: a popup's opening and closing, a group's one Tab stop. `buffer` is
+// text being edited, with selections and undo, and `highlight` colours it, line by line; neither draws anything. A program names this
+// folder in its own `sloppy.scoop`, as `deps: { kit: "../sloppy-kit" }`, and imports what it uses, as `kit/theme` or `kit/buffer`.
+name: "kit"
+source: "."
+exports: ["theme", "behave", "buffer", "highlight"]

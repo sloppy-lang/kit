@@ -1,0 +1,120 @@
+// A row of icon buttons that folds what doesn't fit into a menu.
+import std/gooey.*
+import behave { roving }
+
+// One of a row's actions: its icon, its name, which is its tooltip, its menu label and what a test calls it, and its key, shown beside it.
+pub type Action<T> = { icon: IconName, name: string, action: T, hint: string = "", enabled: bool = true, selected: bool = false }
+
+pub fn action<T>(icon: IconName, name: string, action: T, hint: string = "", enabled: bool = true, selected: bool = false): Action<T> {
+  return Action { icon, name, action, hint, enabled, selected }
+}
+
+// What a row keeps between frames: its menu while it's open, and its tooltips' timing.
+pub mutable type Actions<T> = { var menu: Menu<T>?, rest: Rest }
+
+pub fn Actions.new<T>(): Actions<T> { return Actions { menu: None, rest: Rest.new() } }
+
+// The actions as icon buttons, as many as fit the room the row's given, in their order; the rest go into a menu behind "More" at the
+// end. It's one Tab stop, with the arrow keys moving along it, and each button has its name as a tooltip. Returns the action picked, from a
+// button or the menu.
+pub component ActionRow<T>(row: Actions<T>, actions: List<Action<T>>, key: string = "actions", kind: ButtonKind = .Ghost, gap: int = 4): T? {
+  var picked: T? = None
+  let whole = interact(key: "action row ${key}")
+  let room = laidOut(whole).w
+  let step = CONTROL + float(gap)
+  let fit = if room < 0.0 { actions.length } else { int((room + float(gap)) / step) }
+  let shown = if fit >= actions.length { actions.length } else { (fit - 1).max(0) }
+  let folded = shown < actions.length
+  let group = roving(count: shown + (if folded { 1 } else { 0 }), key: "action group ${key}")
+  // It clips, so it's never wider than the room it's given, however many buttons there were last frame.
+  Box(width: .Grow, height: .Fixed(CONTROL), gap: gap, alignY: .Center, clipX: true) {
+    for i in 0..shown {
+      let a = actions[i]
+      let it = group.item(i, key: "action ${a.name}")
+      if IconButton(a.icon, kind: kind, selected: a.selected, disabled: !a.enabled, name: a.name, interaction: Some(it)) && a.enabled { picked = Some(a.action) }
+      if row.rest.on("${key} ${a.name}", it.hovered) { TooltipBeside(to: it.id, text: a.name, hint: a.hint) }
+    }
+    if folded {
+      let more = group.item(shown, key: "action more ${key}")
+      if IconButton(.More, kind: kind, selected: row.menu != None, name: "More", interaction: Some(more)) {
+        if row.menu != None {
+          row.menu = None
+        } else {
+          let b = boxOf(more)
+          let items = actions.drop(shown).map(a => menuItem(a.name, action: a.action, hint: a.hint, icon: Some(a.icon), enabled: a.enabled))
+          row.menu = Some(openMenu(items, x: b.x, y: b.y + b.h + 4.0))
+        }
+      }
+      if row.rest.on("${key} more", more.hovered && row.menu == None) { TooltipBeside(to: more.id, text: "More") }
+    }
+  }
+  if !folded { row.menu = None }
+  if let menu = row.menu {
+    menu.keys()
+    MenuView(menu)
+    if let t = menu.take() { picked = Some(t) }
+    if menu.closed { row.menu = None }
+  }
+  return picked
+}
+
+// One of a row's text actions: what it says, which is also what a test calls it, and what it does. `ActionRow` is the same for icons;
+// this is for actions whose words are what tells them apart, as Export… and Transfer… on a results header.
+pub type TextAction<T> = { label: string, action: T, enabled: bool = true, danger: bool = false }
+
+pub fn textAction<T>(label: string, action: T, enabled: bool = true, danger: bool = false): TextAction<T> {
+  return TextAction { label, action, enabled, danger }
+}
+
+// How wide the kit's `TextButton` is with `label` in it.
+pub fn textButtonWidth(label: string): float { return float(textWidth(label, font: .Sans(13)) + 24) }
+
+// How much room all of `actions` take in a `TextActionRow`, and how many fit in `room`, in order, keeping room for More when some don't.
+pub fn textActionsWidth<T>(actions: List<TextAction<T>>, gap: float = 4.0): float {
+  return actions.map(a => textButtonWidth(a.label)).sum() + gap * float((actions.length - 1).max(0))
+}
+
+pub fn textActionsThatFit<T>(actions: List<TextAction<T>>, room: float, gap: float = 4.0): int {
+  if textActionsWidth(actions, gap: gap) <= room { return actions.length }
+  var n = actions.length
+  while n > 0 && textActionsWidth(actions.take(n), gap: gap) + gap + CONTROL > room { n -= 1 }
+  return n
+}
+
+// The actions as text buttons, as many as fit in `room`, in their order; the rest go into a menu behind "More" at the end, so none is ever
+// cut. It's one Tab stop, with the arrow keys along it. Returns the action picked, from a button or the menu. `room` is worked out by the
+// row it's in, as what's beside it needs; the row is never wider than it.
+pub component TextActionRow<T>(row: Actions<T>, actions: List<TextAction<T>>, room: float, key: string = "text actions", kind: ButtonKind = .Ghost, gap: int = 4): T? {
+  var picked: T? = None
+  let shown = textActionsThatFit(actions, room, gap: float(gap))
+  let folded = shown < actions.length
+  let group = roving(count: shown + (if folded { 1 } else { 0 }), key: "text action group ${key}")
+  Box(width: .Fit, height: .Fixed(CONTROL), gap: gap, alignY: .Center) {
+    for i in 0..shown {
+      let a = actions[i]
+      let it = group.item(i, key: "text action ${a.label}")
+      if TextButton(a.label, kind: kind, disabled: !a.enabled, danger: a.danger, interaction: Some(it)) && a.enabled { picked = Some(a.action) }
+    }
+    if folded {
+      let more = group.item(shown, key: "text action more ${key}")
+      if IconButton(.More, kind: kind, selected: row.menu != None, name: "More", interaction: Some(more)) {
+        if row.menu != None {
+          row.menu = None
+        } else {
+          let b = boxOf(more)
+          let items = actions.drop(shown).map(a => menuItem(a.label, action: a.action, enabled: a.enabled, danger: a.danger))
+          row.menu = Some(openMenu(items, x: b.x, y: b.y + b.h + 4.0))
+        }
+      }
+      if row.rest.on("${key} more", more.hovered && row.menu == None) { TooltipBeside(to: more.id, text: "More") }
+    }
+  }
+  if !folded { row.menu = None }
+  if let menu = row.menu {
+    menu.keys()
+    MenuView(menu)
+    if let t = menu.take() { picked = Some(t) }
+    if menu.closed { row.menu = None }
+  }
+  return picked
+}

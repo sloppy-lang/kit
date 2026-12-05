@@ -1,0 +1,12 @@
+// The kit's switch, 32 by 18. On, it's white with a knob in the ground colour at the right; off, a hairline track with a grey knob at the
+// left. `name` is what a test calls it. Returns whether it was clicked; the tool decides what that does.
+import std/gooey.*
+
+pub component Switch(on: bool, name: string = "", disabled: bool = false): bool {
+  let it = interact(disabled: disabled, key: if name.isEmpty() { None } else { name })
+  it.describe(.Checkbox, name, selected: on, disabled: disabled)
+  Box(width: .Fixed(32.0), height: .Fixed(18.0), pad: 2, alignX: if on { .End } else { .Start }, alignY: .Center, background: if on { COLOR_ACCENT } else { COLOR_HAIRLINE }, radius: 9.0) {
+    Box(width: .Fixed(14.0), height: .Fixed(14.0), background: if on { COLOR_GROUND } else { COLOR_MUTED }, radius: 7.0) {}
+  }
+  return it.clicked
+}

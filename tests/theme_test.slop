@@ -1,0 +1,167 @@
+// The kit's look, driven as a person would, with no display: what it does at sizes that don't fit, and with the keyboard.
+import std/gooey.*
+import theme
+
+fn tabKeys() {
+  for p in keyPresses() {
+    if p.key == .Tab { if p.shift { focusPrevious() } else { focusNext() } }
+  }
+}
+
+mutable type Tabs = { strip: theme.Strip, var labels: List<theme.TabLabel>, var active: int }
+
+fn tabsOf(n: int): Tabs {
+  var labels: List<theme.TabLabel> = []
+  for i in 0..n { labels = labels.add(theme.TabLabel { key: "t${i}", label: "A tab called number ${i}" }) }
+  return Tabs { strip: theme.Strip.new(), labels, active: 0 }
+}
+
+component TabsView(t: Tabs) {
+  Window("tabs", width: 640, height: 200) {
+    tabKeys()
+    Box(direction: .Column, width: .Grow) {
+      Box(direction: .Row, width: .Grow) {
+        Box(width: .Fixed(200.0), height: .Fixed(40.0)) { Text("Sidebar") }
+        if let act = theme.TabStrip(t.strip, t.labels, t.active, height: theme.TAB_STRIP) {
+          match act {
+            .Pick(i) => t.active = i
+            _ => {}
+          }
+        }
+      }
+      Text("Active ${t.active}")
+    }
+  }
+}
+
+test "a tab strip is no wider than the room it's given, and keeps the active tab in view as the window narrows" {
+  let t = tabsOf(6)
+  t.active = 5
+  let ui = UiTest.open(() => TabsView(t))
+  ui.send("resize 1280 200")
+  ui.send("wait 2")
+  ui.send("resize 640 200")
+  ui.send("wait 2")
+  assert ui.shows("Active 5")
+  let rows = ui.tree().split("\n").filter(r => r.contains(" tab \""))
+  assert rows.any(r => r.contains("selected")) // a tab cut out of view isn't in the tree at all
+  for r in rows {
+    let place = r.split("  ").last() ?? ""
+    let (xs, _) = place.splitOnce(",") ?? ("0", "")
+    let x = xs.toInt() ?? 0
+    let (ws, _) = (place.split(" ").last() ?? "0x0").splitOnce("x") ?? ("0", "")
+    let w = ws.toInt() ?? 0
+    if r.contains("selected") { assert x >= 200 && x + w <= 640 } // the active tab is in view
+    assert x < 640 + 200 // nothing is laid out as if the window were still wide
+  }
+}
+
+test "the tabs are one Tab stop, and the arrow keys pick the next and the one before" {
+  let t = tabsOf(3)
+  let ui = UiTest.open(() => TabsView(t))
+  ui.press("Tab")
+  ui.press("Right")
+  assert ui.shows("Active 1")
+  ui.press("Right")
+  assert ui.shows("Active 2")
+  ui.press("Left")
+  ui.press("Left")
+  assert ui.shows("Active 0")
+}
+
+mutable type Menus = { var menu: theme.Menu<string>? }
+
+component MenuWindow(m: Menus) {
+  Window("menu", width: 300, height: 300) {
+    if Button("Open") {
+      m.menu = Some(theme.openMenu([theme.menuItem("A very long menu entry that goes on well past the width any menu should have", action: "long", hint: "Ctrl+Shift+Alt+L"), theme.menuItem("Short", action: "short")], x: 20.0, y: 40.0))
+    }
+    if let menu = m.menu { theme.MenuView(menu) }
+  }
+}
+
+test "a menu is no wider than the window, however long its labels" {
+  let m = Menus { menu: None }
+  let ui = UiTest.open(() => MenuWindow(m))
+  assert ui.click("Open")
+  assert ui.shows("Short")
+  assert (m.menu?.width ?? 999.0) <= 300.0
+  for r in ui.tree().split("\n").filter(r => r.contains("menuitem")) {
+    let (_, size) = (r.split("  ").last() ?? "").splitOnce(" ") ?? ("", "0x0")
+    let (w, _) = size.splitOnce("x") ?? ("0", "")
+    assert (w.toInt() ?? 999) <= 300 // a row's text is cut with "…" in it, rather than widening it
+  }
+}
+
+mutable type Rich = { strip: theme.Strip, var did: string, var unsaved: bool }
+
+component RichView(r: Rich) {
+  Window("rich", width: 640, height: 200) {
+    Box(direction: .Column, width: .Grow) {
+      let tabs = [
+        theme.TabLabel { key: "a", label: "orders_by_region", detail: "prod / public", icon: Some(.Table), marks: [theme.TabMark { color: COLOR_DANGER }, theme.TabMark { color: COLOR_DANGER, icon: Some(.ArrowUp) }], unsaved: r.unsaved, tip: "a query · prod" },
+        theme.TabLabel { key: "b", label: "main.slop", detail: "src", count: 3 },
+      ]
+      if let act = theme.TabStrip(r.strip, tabs, 0, height: theme.TAB_STRIP_TALL, least: 120.0) {
+        r.did = match act {
+          .Menu { index, x: _, y: _ } => "menu ${index}"
+          .Close(i) => "close ${i}"
+          _ => r.did
+        }
+      }
+      Text("Did ${r.did}")
+    }
+  }
+}
+
+test "a tab can say more: a second line, an icon, marks, a count, an unsaved dot the × takes over, a right-click and a tip" {
+  let r = Rich { strip: theme.Strip.new(), did: "", unsaved: true }
+  let ui = UiTest.open(() => RichView(r))
+  assert ui.shows("prod / public")
+  assert ui.shows("3")
+  assert ui.hover("orders_by_region", role: .Tab)
+  ui.send("wait 40") // frames: past the half second's rest
+  assert ui.shows("a query · prod")
+  assert ui.click("Close orders_by_region", role: .Button)
+  assert ui.shows("Did close 0")
+  assert ui.rightClick("main.slop", role: .Tab)
+  assert ui.shows("Did menu 1")
+}
+
+mutable type Slotted = { strip: theme.Strip, var did: string }
+
+component SlottedView(s: Slotted) {
+  Window("slotted", width: 640, height: 200) {
+    Box(direction: .Column, width: .Grow) {
+      let tabs = [theme.TabLabel { key: "run", label: "nightly" }, theme.TabLabel { key: "doc", label: "notes.md", detail: "docs" }]
+      // Whatever a tool likes in a tab: here a running job's progress beside its name, and the kit's own for the rest.
+      let picked = theme.TabStrip(s.strip, tabs, 1, height: theme.TAB_STRIP_TALL, least: 120.0) { tab, look =>
+        if tab.key == "run" {
+          Box(width: .Grow, height: .Fit, gap: 6, direction: .Column) {
+            Text("${tab.label} · 40%", color: look.ink, lineHeight: 16, shorten: .End)
+            theme.Level(0.4)
+          }
+        } else {
+          theme.TabContent(tab, look)
+        }
+      }
+      if let act = picked {
+        s.did = match act {
+          .Pick(i) => "pick ${i}"
+          _ => s.did
+        }
+      }
+      Text("Did ${s.did}")
+    }
+  }
+}
+
+test "what's in a tab can be anything, and the strip still picks, closes and names it" {
+  let s = Slotted { strip: theme.Strip.new(), did: "" }
+  let ui = UiTest.open(() => SlottedView(s))
+  assert ui.shows("nightly · 40%")
+  assert ui.shows("docs")
+  assert ui.click("nightly", role: .Tab)
+  assert ui.shows("Did pick 0")
+  assert ui.shows("Close notes.md", role: .Button)
+}

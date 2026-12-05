@@ -1,0 +1,555 @@
+import highlight { highlightLine, START, State, Token }
+
+fn pos(line: int, at: int): Pos {
+  return Pos { line: line, at: at }
+}
+
+fn plain(text: string): Buffer {
+  return Buffer.ofText(text, None)
+}
+
+fn edited(b: Buffer, from: Pos, to: Pos, text: string): Selection {
+  return b.edit(from, to, text, at(from), .Whole, 0.0)
+}
+
+test "which place is first" {
+  assert pos(1, 5).isBefore(pos(2, 0))
+  assert pos(1, 2).isBefore(pos(1, 3))
+  assert !pos(1, 3).isBefore(pos(1, 3))
+  assert !pos(2, 0).isBefore(pos(1, 5))
+  let backwards = Selection { anchor: pos(1, 2), caret: pos(0, 1) }
+  assert backwards.low() == pos(0, 1)
+  assert backwards.high() == pos(1, 2)
+  assert !backwards.isEmpty()
+  assert at(pos(3, 3)).isEmpty()
+  assert plain("one\ntwo").selected(backwards) == "ne\ntw"
+}
+
+test "text comes back as it was" {
+  for text in ["", "a", "a\n", "\n", "\n\n", "a\nb", "a\nb\n", "é\n€\n", "no end", "a\r\nb\r\n", "a\r\nb", "mixed\r\nends\n", "just\r"] {
+    assert plain(text).toText() == text
+  }
+}
+
+test "CRLF is a fact about the file, only if it's every line" {
+  let b = plain("a\r\nb\r\nc")
+  assert b.lines[0] == "a"
+  assert b.lines[2] == "c"
+  let mixed = plain("a\r\nb\n")
+  assert mixed.lines[0] == "a\r"
+  let _ = edited(b, pos(1, 1), pos(1, 1), "x\ny")
+  assert b.toText() == "a\r\nbx\r\ny\r\nc"
+}
+
+test "replacing within a line, across lines, with lines" {
+  let b = plain("one\ntwo\nthree")
+  assert edited(b, pos(0, 1), pos(0, 2), "XX").caret == pos(0, 3)
+  assert b.toText() == "oXXe\ntwo\nthree"
+  assert edited(b, pos(0, 3), pos(2, 2), "-").caret == pos(0, 4)
+  assert b.toText() == "oXX-ree"
+  assert b.lineCount() == 1
+  assert edited(b, pos(0, 1), pos(0, 3), "a\nb\nc").caret == pos(2, 1)
+  assert b.toText() == "oa\nb\nc-ree"
+  assert edited(b, pos(1, 0), pos(2, 0), "").caret == pos(1, 0)
+  assert b.toText() == "oa\nc-ree"
+}
+
+test "many lines at once" {
+  let long = "x\n".repeat(1000)
+  let b = plain("start\nend")
+  let _ = edited(b, pos(1, 0), pos(1, 0), long)
+  assert b.lineCount() == 1002
+  assert b.line(1000) == "x"
+  assert b.line(1001) == "end"
+  let _ = edited(b, pos(1, 0), pos(1001, 0), "")
+  assert b.toText() == "start\nend"
+  assert b.lineCount() == 2
+}
+
+test "undo keeps a bounded amount, and still knows whether it's saved" {
+  let b = plain("")
+  for i in 0..20 {
+    let _ = b.edit(b.lastPos(), b.lastPos(), "${i % 10}", at(pos(0, 0)), .Whole, float(i))
+  }
+  b.markSaved() // at 20 steps
+  let textAtSave = b.toText()
+  b.forgetOldEdits(8, 1000)
+  assert b.undoStack.length == 8
+  assert b.undoBytes == 8
+  assert !b.isDirty()
+  var steps = 0
+  while let _ = b.undo() { steps += 1 }
+  assert steps == 8
+  assert b.toText() == textAtSave.slice(0, to: 12)
+  assert b.isDirty() // what's left is older than what was saved, and it isn't what was saved
+  while let _ = b.redo() {}
+  assert b.toText() == textAtSave
+  assert !b.isDirty()
+
+  // Bytes count too, the newest step stays however big it is, and redo counts until it's gone.
+  let big = plain("")
+  let _ = big.edit(pos(0, 0), pos(0, 0), "aaaa", at(pos(0, 0)), .Whole, 0.0)
+  let _ = big.edit(big.lastPos(), big.lastPos(), "bbbb", at(pos(0, 0)), .Whole, 10.0)
+  let _ = big.edit(big.lastPos(), big.lastPos(), "cccccc", at(pos(0, 0)), .Whole, 20.0)
+  assert big.undoBytes == 14
+  let _ = big.undo()
+  assert big.undoBytes == 14
+  let _ = big.edit(big.lastPos(), big.lastPos(), "d", at(pos(0, 0)), .Whole, 30.0)
+  assert big.undoBytes == 9
+  big.forgetOldEdits(100, 5)
+  assert big.undoStack.length == 2
+  assert big.undoBytes == 5
+  big.forgetOldEdits(100, 0)
+  assert big.undoStack.length == 1
+  assert big.undoBytes == 1
+
+  // Never saved, with its oldest steps forgotten: undoing everything isn't back to the file.
+  let never = plain("file")
+  for i in 0..5 {
+    let _ = never.edit(never.lastPos(), never.lastPos(), "x", at(pos(0, 0)), .Whole, float(i * 10))
+  }
+  never.forgetOldEdits(2, 1000)
+  while let _ = never.undo() {}
+  assert never.toText() == "filexxxx".slice(0, to: never.toText().length)
+  assert never.toText() != "file"
+  assert never.isDirty()
+  never.markSaved() // and saving there is saved
+  assert !never.isDirty()
+
+  // Ordinary undo to where it was opened is still clean.
+  let clean = plain("file")
+  let _ = clean.edit(clean.lastPos(), clean.lastPos(), "x", at(pos(0, 0)), .Whole, 0.0)
+  assert clean.isDirty()
+  let _ = clean.undo()
+  assert !clean.isDirty()
+}
+
+test "a long line's colours are the same however often they're asked for, and follow edits" {
+  let long = "let a = \"${"x".repeat(2000)}\" // end\nlet b = 1\nlet c = \"${"y".repeat(2000)}\""
+  let b = Buffer.ofText(long, START)
+  let first = b.tokens(0) ?? []
+  assert first == highlightLine(b.line(0), START).tokens
+  assert (b.tokens(0) ?? []) == first
+  assert (b.tokens(2) ?? []) == highlightLine(b.line(2), START).tokens
+  let _ = edited(b, pos(0, 0), pos(0, 3), "var")
+  assert b.line(0).startsWith("var")
+  assert (b.tokens(0) ?? []) == highlightLine(b.line(0), START).tokens
+  // A change above can change what a long line means without the line itself changing.
+  let _ = edited(b, pos(0, 0), pos(0, 0), "/* ")
+  assert (b.tokens(2) ?? []) == highlightLine(b.line(2), highlightLine(b.line(1), highlightLine(b.line(0), START).state).state).tokens
+}
+
+test "text between two places" {
+  let b = plain("one\ntwo\nthree")
+  assert b.textIn(pos(0, 1), pos(0, 2)) == "n"
+  assert b.textIn(pos(0, 2), pos(1, 1)) == "e\nt"
+  assert b.textIn(pos(0, 0), pos(2, 5)) == "one\ntwo\nthree"
+  assert b.textIn(pos(0, 3), pos(1, 0)) == "\n"
+}
+
+test "a place that isn't one becomes the nearest that is" {
+  let b = plain("é€\nab")
+  assert b.clamp(pos(-1, 3)) == pos(0, 0)
+  assert b.clamp(pos(9, 9)) == pos(1, 2)
+  assert b.clamp(pos(2, 0)) == pos(1, 2)
+  assert b.clamp(pos(0, 1)) == pos(0, 0)
+  assert b.clamp(pos(0, 3)) == pos(0, 2)
+  assert b.clamp(pos(0, 4)) == pos(0, 2)
+  assert b.clamp(pos(0, 99)) == pos(0, 5)
+  assert b.clamp(pos(0, -4)) == pos(0, 0)
+  assert b.clamp(pos(1, 1)) == pos(1, 1)
+}
+
+test "undo and redo put back the text and the selection" {
+  let b = plain("hello")
+  let before = Selection { anchor: pos(0, 1), caret: pos(0, 3) }
+  let after = b.edit(pos(0, 1), pos(0, 3), "E\nL", before, .Whole, 0.0)
+  assert after.caret == pos(1, 1)
+  assert b.toText() == "hE\nLlo"
+  assert b.undo() == Some(before)
+  assert b.toText() == "hello"
+  assert b.redo() == Some(after)
+  assert b.toText() == "hE\nLlo"
+  assert b.redo() == None
+  assert b.undo() == Some(before)
+  assert b.undo() == None
+}
+
+test "an edit goes to the nearest places that exist, and every one is a new version" {
+  let b = plain("é\nab")
+  let start = b.version
+  let _ = b.edit(pos(9, 9), pos(99, 0), "!", at(pos(0, 0)), .Whole, 0.0)
+  assert b.toText() == "é\nab!"
+  assert b.version > start
+  let _ = b.edit(pos(0, 1), pos(1, 1), "", at(pos(0, 0)), .Whole, 0.0)
+  assert b.toText() == "b!"
+}
+
+test "an edit after undoing means there's nothing to redo" {
+  let b = plain("a")
+  let _ = edited(b, pos(0, 0), pos(0, 0), "x")
+  let _ = b.undo()
+  let _ = edited(b, pos(0, 0), pos(0, 0), "y")
+  assert b.redo() == None
+  assert b.toText() == "ya"
+}
+
+fn typed(b: Buffer, text: string, time: float) {
+  let end = b.lastPos()
+  let _ = b.edit(end, end, text, at(end), .Typing, time)
+}
+
+test "typing is one step, until a pause, a space or a new line" {
+  let b = plain("")
+  typed(b, "a", 0.0)
+  typed(b, "b", 0.5)
+  typed(b, "c", 1.0)
+  let _ = b.undo()
+  assert b.toText() == ""
+  let _ = b.redo()
+  assert b.toText() == "abc"
+
+  typed(b, "d", 3.0)
+  let _ = b.undo()
+  assert b.toText() == "abc"
+  typed(b, "e", 3.0)
+  typed(b, " ", 3.1)
+  typed(b, "f", 3.2)
+  assert b.toText() == "abce f"
+  let _ = b.undo()
+  assert b.toText() == "abce"
+
+  typed(b, "g", 3.3)
+  typed(b, "\n", 3.4)
+  typed(b, "h", 3.5)
+  let _ = b.undo()
+  assert b.toText() == "abceg\n"
+  let _ = b.undo()
+  assert b.toText() == "abceg"
+}
+
+test "going back and forward lands where the last of a step did" {
+  let b = plain("")
+  typed(b, "a", 0.0)
+  typed(b, "b", 0.1)
+  assert b.undo() == Some(at(pos(0, 0)))
+  assert b.redo() == Some(at(pos(0, 2)))
+}
+
+test "only like joins like" {
+  let b = plain("abc")
+  let _ = b.edit(pos(0, 3), pos(0, 3), "x", at(pos(0, 3)), .Typing, 0.0)
+  let _ = b.edit(pos(0, 3), pos(0, 4), "", at(pos(0, 4)), .Deleting, 0.1)
+  let _ = b.undo()
+  assert b.toText() == "abcx"
+  let back = plain("abc")
+  let _ = back.edit(pos(0, 2), pos(0, 3), "", at(pos(0, 3)), .Deleting, 0.0)
+  let _ = back.edit(pos(0, 2), pos(0, 2), "d", at(pos(0, 2)), .Typing, 0.1)
+  let _ = back.undo()
+  assert back.toText() == "ab"
+  let w = plain("abc")
+  let _ = w.edit(pos(0, 2), pos(0, 3), "", at(pos(0, 3)), .Whole, 0.0)
+  let _ = w.edit(pos(0, 1), pos(0, 2), "", at(pos(0, 2)), .Whole, 0.1)
+  let _ = w.undo()
+  assert w.toText() == "ab"
+}
+
+test "typing somewhere else is a new step" {
+  let b = plain("abc")
+  let _ = b.edit(pos(0, 3), pos(0, 3), "x", at(pos(0, 3)), .Typing, 0.0)
+  let _ = b.edit(pos(0, 0), pos(0, 0), "y", at(pos(0, 0)), .Typing, 0.1)
+  assert b.toText() == "yabcx"
+  let _ = b.undo()
+  assert b.toText() == "abcx"
+}
+
+test "typing over a selection isn't joined to what's before, and what comes after is" {
+  let b = plain("abc")
+  let _ = b.edit(pos(0, 3), pos(0, 3), "x", at(pos(0, 3)), .Typing, 0.0)
+  let _ = b.edit(pos(0, 3), pos(0, 4), "y", at(pos(0, 3)), .Typing, 0.1)
+  let _ = b.edit(pos(0, 4), pos(0, 4), "z", at(pos(0, 4)), .Typing, 0.2)
+  assert b.toText() == "abcyz"
+  let _ = b.undo()
+  assert b.toText() == "abcx"
+}
+
+test "backspacing and deleting are one step each way" {
+  let b = plain("abcdef")
+  let _ = b.edit(pos(0, 5), pos(0, 6), "", at(pos(0, 6)), .Deleting, 0.0)
+  let _ = b.edit(pos(0, 4), pos(0, 5), "", at(pos(0, 5)), .Deleting, 0.1)
+  assert b.toText() == "abcd"
+  assert b.undo() == Some(at(pos(0, 6)))
+  assert b.toText() == "abcdef"
+  let _ = b.redo()
+  let _ = b.edit(pos(0, 0), pos(0, 1), "", at(pos(0, 0)), .Deleting, 5.0)
+  let _ = b.edit(pos(0, 0), pos(0, 1), "", at(pos(0, 0)), .Deleting, 5.1)
+  assert b.toText() == "cd"
+  let _ = b.undo()
+  assert b.toText() == "abcd"
+}
+
+test "what's different from the saved text" {
+  let b = plain("a")
+  assert !b.isDirty()
+  typed(b, "b", 0.0)
+  assert b.isDirty()
+  let _ = b.undo()
+  assert !b.isDirty()
+  let _ = b.redo()
+  assert b.isDirty()
+  b.markSaved()
+  assert !b.isDirty()
+  let _ = b.undo()
+  assert b.isDirty()
+  let _ = b.redo()
+  assert !b.isDirty()
+  // Joining on to what was saved is a change.
+  typed(b, "c", 0.5)
+  assert b.isDirty()
+  let _ = b.undo()
+  assert b.toText() == "a"
+  assert b.isDirty()
+}
+
+test "setting the whole text only changes what differs" {
+  for pair in [("a\nb\nc\n", "a\nX\nc\n"), ("a\nb\nc", "a\nc"), ("a\nc", "a\nb\nc"), ("a\nb", "a"), ("a", "a\nb"), ("b", "a\nb"), ("a\nb", "b"), ("", "x"), ("x", ""), ("a\n", "a"), ("a", "a\n"), ("same\n", "same\n"), ("a\na\na", "a\na"), ("a\na", "a\na\na"), ("p\nq\nr\ns", "p\nx\ny\nz\ns")] {
+    let b = plain(pair[0])
+    let _ = b.setText(pair[1], at(pos(0, 0)), 0.0)
+    assert b.toText() == pair[1]
+    if pair[0] != pair[1] {
+      let _ = b.undo()
+      assert b.toText() == pair[0]
+      assert b.undoStack.length == 0
+    } else {
+      assert b.undoStack.length == 0
+    }
+  }
+}
+
+test "setting the whole text leaves the selection where it can" {
+  let b = plain("  a\nb\n")
+  let kept = Selection { anchor: pos(1, 0), caret: pos(1, 1) }
+  assert b.setText("a\nb\n", kept, 0.0) == kept
+  let far = at(pos(9, 9))
+  assert b.setText("a\n", far, 0.0).caret == pos(1, 0)
+}
+
+test "moving over text" {
+  let b = plain("aé€\nb")
+  assert b.after(pos(0, 0)) == pos(0, 1)
+  assert b.after(pos(0, 1)) == pos(0, 3)
+  assert b.after(pos(0, 3)) == pos(0, 6)
+  assert b.after(pos(0, 6)) == pos(1, 0)
+  assert b.after(pos(1, 1)) == pos(1, 1)
+  assert b.before(pos(1, 0)) == pos(0, 6)
+  assert b.before(pos(0, 6)) == pos(0, 3)
+  assert b.before(pos(0, 3)) == pos(0, 1)
+  assert b.before(pos(0, 0)) == pos(0, 0)
+}
+
+test "moving by words" {
+  let b = plain("  let abc_1 = f(é)  \nnext")
+  assert b.wordAfter(pos(0, 0)) == pos(0, 5)
+  assert b.wordAfter(pos(0, 5)) == pos(0, 11)
+  assert b.wordAfter(pos(0, 11)) == pos(0, 13)
+  assert b.wordAfter(pos(0, 15)) == pos(0, 16)
+  assert b.wordAfter(pos(0, 16)) == pos(0, 18)
+  assert b.wordAfter(pos(0, 19)) == pos(0, 21)
+  assert b.wordAfter(pos(0, 21)) == pos(1, 0)
+  assert b.wordBefore(pos(1, 0)) == pos(0, 21)
+  assert b.wordBefore(pos(0, 21)) == pos(0, 18)
+  assert b.wordBefore(pos(0, 18)) == pos(0, 16)
+  assert b.wordBefore(pos(0, 16)) == pos(0, 15)
+  assert b.wordBefore(pos(0, 11)) == pos(0, 6)
+  assert b.wordBefore(pos(0, 2)) == pos(0, 0)
+  assert b.wordBefore(pos(0, 0)) == pos(0, 0)
+  let tabbed = plain("a\tb")
+  assert tabbed.wordAfter(pos(0, 1)) == pos(0, 3)
+  assert tabbed.wordBefore(pos(0, 2)) == pos(0, 0)
+}
+
+test "the word a double click lands on" {
+  let b = plain("let abc  = é1;")
+  assert b.wordAround(pos(0, 5)) == Selection { anchor: pos(0, 4), caret: pos(0, 7) }
+  assert b.wordAround(pos(0, 8)) == Selection { anchor: pos(0, 7), caret: pos(0, 9) }
+  assert b.wordAround(pos(0, 13)) == Selection { anchor: pos(0, 11), caret: pos(0, 14) }
+  assert b.wordAround(pos(0, 15)) == Selection { anchor: pos(0, 14), caret: pos(0, 15) }
+  assert plain("").wordAround(pos(0, 0)) == at(pos(0, 0))
+}
+
+test "home goes to the text and then the start of the line" {
+  let b = plain("  \tabc\n")
+  assert b.home(pos(0, 5)) == pos(0, 3)
+  assert b.home(pos(0, 3)) == pos(0, 0)
+  assert b.home(pos(0, 0)) == pos(0, 3)
+  assert b.home(pos(1, 0)) == pos(1, 0)
+  assert b.indentOf(0) == "  \t"
+  assert b.indentOf(1) == ""
+}
+
+test "finding" {
+  let b = plain("abcabc\nnone\naaa\n")
+  assert b.findAll("abc") == [pos(0, 0), pos(0, 3)]
+  assert b.findAll("") == []
+  assert b.findAll("a\nb") == []
+  assert b.findAll("zzz") == []
+  // What's found doesn't overlap.
+  assert b.findAll("aa") == [pos(2, 0)]
+  assert plain("é€é").findAll("é") == [pos(0, 0), pos(0, 5)]
+}
+
+// Everything worked out afresh, which the kept states have to match.
+fn freshStates(b: Buffer): List<State> {
+  let states: MutList<State> = MutList.empty()
+  var state = START
+  for i in 0..b.lineCount() {
+    states.push(state)
+    state = highlightLine(b.line(i), state).state
+  }
+  return states.freeze()
+}
+
+fn expectColours(b: Buffer, upTo: int) {
+  let fresh = freshStates(b)
+  let last = if upTo < b.lineCount() { upTo } else { b.lineCount() - 1 }
+  for i in 0..last + 1 {
+    let tokens = b.tokens(i) ?? panic("it's coloured")
+    let want = highlightLine(b.line(i), fresh[i]).tokens
+    if tokens != want { panic("line ${i} of ${b.lineCount()}, which is `${b.line(i)}`, has the wrong colours") }
+  }
+}
+
+fn coloured(text: string): Buffer {
+  return Buffer.ofText(text, START)
+}
+
+test "a file that isn't coloured has no colours" {
+  assert plain("let x = 1").tokens(0) == None
+}
+
+test "colours follow an edit that changes what the rest of the file is" {
+  let b = coloured("let a = 1\nlet b = 2\nlet c = 3\n")
+  expectColours(b, 9)
+  let _ = edited(b, pos(1, 0), pos(1, 0), "/* ")
+  expectColours(b, 9)
+  let _ = edited(b, pos(2, 0), pos(2, 0), "*/ ")
+  expectColours(b, 9)
+  let _ = b.undo()
+  expectColours(b, 9)
+  let _ = b.undo()
+  expectColours(b, 9)
+}
+
+test "only as much as was asked for is worked out, and an edit doesn't redo the rest" {
+  let b = coloured("let a = 1\n".repeat(1000))
+  let colours = b.colours ?? panic("it's coloured")
+  let _ = b.tokens(10)
+  assert colours.known == 10
+  let _ = b.tokens(999)
+  assert colours.known == 999
+  let _ = edited(b, pos(5, 0), pos(5, 0), "x")
+  assert colours.known == 5
+  // The next line it looks at comes out the same, so all the rest is right again.
+  let _ = b.tokens(6)
+  assert colours.known == 999
+  expectColours(b, 2000)
+}
+
+test "an edit that adds lines only redoes what it has to" {
+  let b = coloured("let a = 1\n".repeat(1000))
+  let colours = b.colours ?? panic("it's coloured")
+  let _ = b.tokens(999)
+  let _ = edited(b, pos(5, 0), pos(5, 0), "x\ny\nz\n")
+  let _ = b.tokens(10)
+  assert colours.known == 1002
+  expectColours(b, 2000)
+}
+
+test "an edit below one that hasn't been coloured yet" {
+  let b = coloured("a\n".repeat(100))
+  let _ = b.tokens(99)
+  let _ = edited(b, pos(50, 0), pos(50, 0), "/*")
+  let _ = edited(b, pos(5, 0), pos(5, 0), "x\ny\nz\n1\n2\n3\n4\n5\n6\n7\n")
+  expectColours(b, 200)
+}
+
+test "edits with no colouring between them" {
+  let b = coloured("a\n".repeat(100))
+  let _ = b.tokens(99)
+  let _ = edited(b, pos(10, 0), pos(10, 0), "/*")
+  let _ = edited(b, pos(50, 0), pos(50, 0), "*/")
+  let _ = edited(b, pos(70, 0), pos(72, 0), "")
+  let _ = edited(b, pos(5, 0), pos(5, 0), "x\ny\nz")
+  expectColours(b, 200)
+}
+
+// An ordinary random generator, with no dependencies. It has to give the same numbers every time.
+mutable type Random = { var state: int }
+
+fn Random.next(self, below: int): int {
+  self.state = (self.state *% 6364136223846793005 +% 1442695040888963407) & 0x7FFFFFFFFFFFFFFF
+  return (self.state >> 20) % below
+}
+
+let PIECES = ["a", " ", "\n", "é", "€", "let x = 1", "\n\n", "/*", "*/", "\"", "\${", "}", "// c", "\n  fn f() {\n}\n", "\t", ""]
+
+// The same text as a plain string, which is simple enough to be sure of.
+fn offsetOf(text: string, target: Pos): int {
+  var line = 0
+  var at = 0
+  while line < target.line {
+    at = (text.indexOf("\n", from: at) ?? panic("no such line")) + 1
+    line += 1
+  }
+  return at + target.at
+}
+
+fn Random.place(self, b: Buffer): Pos {
+  return b.clamp(pos(self.next(b.lineCount()), self.next(40)))
+}
+
+test "any edits, against the same edits on a plain string, then all undone and redone" {
+  for seed in 1..41 {
+    let random = Random { state: seed }
+    let start = "first\n/* line */\n\nlast"
+    let b = coloured(start)
+    var model = start
+    let versions: MutList<string> = MutList.empty()
+    for _ in 0..60 {
+      var from = random.place(b)
+      var to = random.place(b)
+      if to.isBefore(from) {
+        let swap = from
+        from = to
+        to = swap
+      }
+      let piece = PIECES[random.next(PIECES.length)]
+      let startAt = offsetOf(model, from)
+      let endAt = offsetOf(model, to)
+      let kind = match random.next(3) {
+        0 => EditKind.Typing
+        1 => EditKind.Deleting
+        _ => EditKind.Whole
+      }
+      let selection = b.edit(from, to, piece, at(from), kind, float(random.next(3)))
+      model = "${model.slice(0, to: startAt)}${piece}${model.slice(endAt)}"
+      assert b.toText() == model
+      assert selection.caret == b.clamp(selection.caret)
+      assert offsetOf(model, selection.caret) == startAt + piece.length
+      if random.next(4) == 0 { expectColours(b, random.next(b.lineCount() + 1)) }
+      versions.push(model)
+    }
+    expectColours(b, b.lineCount())
+    let finished = b.toText()
+    while b.undoStack.length > 0 {
+      let _ = b.undo()
+      if random.next(4) == 0 { expectColours(b, b.lineCount()) }
+    }
+    assert b.toText() == start
+    assert !b.isDirty()
+    expectColours(b, b.lineCount())
+    while b.redo().isSome() {}
+    assert b.toText() == finished
+    expectColours(b, b.lineCount())
+  }
+}

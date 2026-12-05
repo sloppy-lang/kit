@@ -1,0 +1,23 @@
+// The kit's spinner: Lucide's loader arc, a bit over three quarters of a circle, turning a twelfth of the way round twelve times a second.
+// It asks for frames only while it's drawn, so a wait costs those frames and no more.
+import std/gooey.*
+import std/math
+
+let SPINNER_STEPS = 12.0 // per second
+
+pub component Spinner(size: float = 16.0, color: Color = COLOR_MUTED) {
+  let now = frameTime()
+  let step = math.floor(now * SPINNER_STEPS)
+  wakeAt((step + 1.0) / SPINNER_STEPS)
+  let turn = (step % SPINNER_STEPS) * 30.0
+  Paint(width: .Fixed(size), height: .Fixed(size)) {
+    let unit = size / 24.0
+    paintPath(color, width: 1.5) {
+      // 0 to 288 degrees round the middle at a radius of 9 out of 24, drawn like the board's arc, then turned.
+      for k in 0..33 {
+        let angle = (turn + float(k) * 9.0) * math.PI / 180.0
+        paintPoint(12.0 * unit + 9.0 * unit * math.cos(angle), 12.0 * unit + 9.0 * unit * math.sin(angle))
+      }
+    }
+  }
+}

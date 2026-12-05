@@ -1,0 +1,63 @@
+// A size that a handle changes, as a sidebar's width or a bottom panel's height: dragging the handle, or with the handle focused, the arrow
+// keys by 16 points, Home to the least and End to the most. It's kept on the element, as a popup's state is, starting at `start`, and never
+// under `least` or over `most`, which a program can work out each frame from the window's size.
+//
+//   let side = split(key: "sidebar", start: 240.0, least: 180.0, most: 360.0)
+//   Box(width: .Fixed(side.size())) { ... }
+//   ... the handle's look, with `let it = interact(key: "sidebar handle", focusable: true)` and then `side.handle(it)` ...
+import std/gooey.*
+
+pub type Split = { kept: Kept, least: float, most: float }
+
+pub fn split(key: string, start: float, least: float, most: float): Split {
+  let s = Split { kept: kept(key: key), least, most: most.max(least) }
+  if !s.kept.bool("set") {
+    s.kept.setBool("set", to: true)
+    s.kept.setFloat("size", to: start)
+  }
+  let _ = s.kept.float("size")
+  let _ = s.kept.float("from")
+  let _ = s.kept.float("at")
+  return s
+}
+
+pub fn Split.size(self): float { return self.kept.float("size").clamp(self.least, self.most) }
+
+pub fn Split.set(self, size: float) { self.kept.setFloat("size", to: size.clamp(self.least, self.most)) }
+
+// Called each frame with the handle's interaction. `across` is a handle between panes side by side, dragged sideways; otherwise one between
+// panes stacked, dragged up and down. `sign` is -1 where dragging right or down makes the size smaller, as for a panel on the right or at
+// the bottom.
+pub fn Split.handle(self, it: Interaction, across: bool = true, sign: float = 1.0) {
+  let at = if across { mouseX() } else { mouseY() }
+  if it.pressed {
+    self.kept.setFloat("from", to: self.size())
+    self.kept.setFloat("at", to: at)
+  }
+  if it.held { self.set(self.kept.float("from") + (at - self.kept.float("at")) * sign) }
+  if it.focused {
+    for p in keyPresses() {
+      let less = if across { p.key == .Left } else { p.key == .Up }
+      let more = if across { p.key == .Right } else { p.key == .Down }
+      if less { self.set(self.size() - 16.0 * sign) }
+      if more { self.set(self.size() + 16.0 * sign) }
+      if p.key == .Home { self.set(self.least) }
+      if p.key == .End { self.set(self.most) }
+    }
+  }
+  if it.hovered || it.held { setCursor(if across { .ResizeEW } else { .ResizeNS }) }
+}
+
+// Keeps the split at `size`, worked out each frame from the window, until its handle moves it, as a sidebar a share of the window wide
+// that keeps the width it's dragged to. Call it each frame, after `split`.
+pub fn Split.follow(self, size: float) {
+  let k = self.kept
+  if k.bool("moved") { return }
+  if k.bool("following") && k.float("size") != k.float("followed") {
+    k.setBool("moved", to: true)
+    return
+  }
+  self.set(size)
+  k.setBool("following", to: true)
+  k.setFloat("followed", to: k.float("size"))
+}

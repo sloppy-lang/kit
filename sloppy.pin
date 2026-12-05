@@ -1,0 +1,3 @@
+# The sloppy-lang commit this repository builds and tests with. Move it on purpose, then run ./compiler.sh and the tests.
+repo=../sloppy-lang
+rev=8d772192ffd43aa6ea7d34d18f532c6738d54b48

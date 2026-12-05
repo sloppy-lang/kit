@@ -1,0 +1,382 @@
+// The kit's tabs, like dbui's, as the Files — Tabs and navigation board draws them. The tabs sit on a strip's floor. The active one is
+// filled with the colour of what's under the strip, with rounded top corners and a concave flare at each side of its foot, so tab and
+// toolbar are one shape. Inactive tabs show only their names, with the kit's hover as an inset pill and × in a slot that's always there.
+// It's generic over what a tab is: a tool gives each tab a lasting key and a name, and hears what was done through `TabAct`.
+//
+// Everything moves with one ease, an exponential approach with an e-fold of about 25 ms:
+// - switching cross-fades the fills and names and grows and shrinks the flares;
+// - a new tab grows from nothing, and a closing one shrinks away while the others slide;
+// - every tab eases to its new width when tabs are added or removed;
+// - a dragged tab's neighbours slide aside.
+//
+// Nothing moves once it has arrived, so a strip at rest asks for no frames. With reduced motion, `GOOEY_NO_MOTION` or in a replay,
+// everything is at once where it's going.
+import std/gooey.*
+import behave { Roving, roving }
+
+pub let TAB_STRIP = 36.0 // the strip's height
+pub let TAB_HEIGHT = 30.0
+pub let TAB_STRIP_TALL = 44.0 // the strip's height for tabs with a second line
+pub let TAB_TALL = 38.0
+pub let TAB_MOST = 200.0 // a tab's width, shrinking as tabs share the strip down to TAB_LEAST; past that the row scrolls
+pub let TAB_LEAST = 96.0
+pub let TAB_GAP = 8.0
+pub let FLARE = 10.0
+let STRIP_PAD = 16.0
+let SCROLL_PAD = 10 // inside a scrolling row's clip, so the active tab's flares are never cut
+let LIFTED_SHADOW = Shadow { blur: 24.0, y: 8.0, color: Color(0x00000066) }
+let DRAG_AFTER = 4.0 // how far, in points, the pointer moves with a tab held before it's a drag
+
+// A tab as the strip knows it: a key that stays with it while it's open, and its name, which is shortened in the middle to fit. A tab can
+// say more, and each is drawn only when it's given:
+// - `detail`, a second line in the mono face, as a file's folder or what a query runs on; a strip with any tab that has one is
+//   `TAB_TALL`, and wants a `height` of `TAB_STRIP_TALL`;
+// - `icon`, before the name, as the kind of tab;
+// - `marks`, small dots or icons in their colours before the second line, or before the name when there's none, as production's red;
+// - `count`, in red after the name, as a file's problems;
+// - `unsaved`, a dot in the ×'s place, which the × takes back under the pointer;
+// - `tip`, said under the tab with its whole name after the pointer rests on it, as where it is.
+pub type TabLabel = { key: string, label: string, detail: string = "", icon: IconName? = None, marks: List<TabMark> = [], count: int = 0, unsaved: bool = false, tip: string = "" }
+
+// How a tab is as it's drawn, for a strip's `content`: `on` is how far it is the active one, eased from 0 to 1 as it's picked, `hovered`
+// whether the pointer's on it, `ink` the colour for its name and `faint` for what's less, both following those, and `lifted` whether it's
+// the copy that follows the pointer while it's dragged.
+pub type TabLook = { on: float, hovered: bool, ink: Color, faint: Color, lifted: bool = false }
+
+// What's drawn in a tab, between its left edge and its × slot, given the tab and how it is.
+pub alias TabView = mutable fn(TabLabel, TabLook)
+
+// A mark on a tab: a dot in its colour, or with `icon`, that icon in it.
+pub type TabMark = { color: Color, icon: IconName? = None }
+
+// What was done in the strip this frame. Tabs are named by their index in the list the strip was given.
+pub type TabAct =
+  | Pick(int) // pressed, to make it the active one
+  | Close(int) // its × was clicked, or it was middle-clicked
+  | Move { from: int, to: int } // dragged and let go
+  | Add // the +
+  | ShowAll { x: float, y: float } // the chevron that lists every tab when they don't all fit, with where its menu goes
+  | Menu { index: int, x: float, y: float } // right-clicked, with where its menu goes
+
+// A value that eases to whatever target it's given, with the one ease, as a tab's width does when tabs are added or removed.
+pub mutable type Glide = { key: string, var from: float, var to: float, var gen: int, var now: float }
+
+pub fn Glide.new(key: string, start: float): Glide { return Glide { key, from: start, to: start, gen: 0, now: start } }
+
+pub fn Glide.toward(self, target: float): float {
+  if target != self.to {
+    self.from = self.now
+    self.to = target
+    self.gen += 1
+  }
+  let t = ease("${self.key} ${self.gen}", on: true, from: 0.0)
+  self.now = self.from + (self.to - self.from) * t
+  return self.now
+}
+
+pub fn Glide.resting(self): bool { return self.now == self.to }
+
+// A closed tab, kept in its place while it shrinks away.
+pub type Leaving = { tab: TabLabel, at: int }
+
+// What the strip keeps between frames: a press or drag, the row's scroll, the closing tabs, and the width the tabs share.
+pub mutable type Strip = {
+  var pressed: string, // the key of the tab a press is on
+  var pressX: float,
+  var grabX: float, // where on the tab it was grabbed
+  var dragging: bool,
+  var landing: int, // where a dragged tab would go, in the list without it
+  var scroll: float,
+  var activeKey: string, // last frame's active tab, to scroll a new active one into view
+  var room: float, // last frame's room for the row, to scroll the active one back into view when it changes
+  slot: Glide,
+  closing: MutList<Leaving>,
+  var settling: string, // a released tab on its way from the pointer into its place
+  var settleFrom: float,
+  var settleGen: int,
+  var moving: bool, // something in the strip was still moving last frame
+  var hovered: string, // the key of the tab under the pointer, or ""
+  rest: Rest, // how long the pointer's rested on it, for its tip
+}
+
+pub fn Strip.new(): Strip {
+  return Strip { pressed: "", pressX: 0.0, grabX: 0.0, dragging: false, landing: 0, scroll: 0.0, activeKey: "", room: 0.0, slot: Glide.new("tab slot", TAB_MOST), closing: MutList.empty(), settling: "", settleFrom: 0.0, settleGen: 0, moving: false, hovered: "", rest: Rest.new() }
+}
+
+// Records a closed tab: it shrinks away in place while the others close the gap.
+pub fn Strip.closed(self, tab: TabLabel, at: int) { self.closing.push(Leaving { tab, at }) }
+
+// Whether anything in the strip was still moving last frame. Once everything has arrived it's false, and the strip asks for no frames.
+pub fn Strip.isMoving(self): bool { return self.moving }
+
+// The strip is gone, with one tab left: clears anything still moving, held or closing.
+pub fn Strip.gone(self) {
+  self.closing.clear()
+  self.moving = false
+  self.pressed = ""
+  self.dragging = false
+}
+
+// A fill-only corner at the active tab's foot, flaring it into what's under it: a square of `ground` minus a quarter circle of the strip's
+// `surface`. Its width follows `on`, so it grows and shrinks as a tab becomes active or stops being active.
+pub component Flare(right: bool, on: float, surface: Color, ground: Color) {
+  if on >= 0.01 {
+    let side = (FLARE * on).round()
+    Box(width: .Fixed(side), height: .Fixed(FLARE), background: ground) {
+      Box(width: .Fixed(side), height: .Fixed(FLARE), background: surface, corners: Some(if right { Corners { topLeft: 0.0, topRight: 0.0, bottomRight: 0.0, bottomLeft: side } } else { Corners { topLeft: 0.0, topRight: 0.0, bottomRight: side, bottomLeft: 0.0 } })) {}
+    }
+  }
+}
+
+// One tab, `width` wide as far as it has grown. Returns what was done to it.
+component StripTab(strip: Strip, tab: TabLabel, index: int, active: bool, width: float, tall: float, surface: Color, ground: Color, content: TabView, offset: float = 0.0, leaving: bool = false, group: Roving? = None): TabAct? {
+  var act: TabAct? = None
+  let on = ease("tab ${tab.key}", active)
+  // The tabs are one Tab stop, at the active one, and the arrow keys go to the others.
+  let it = if let g = group { if leaving { interact(disabled: true, key: "tab ${tab.key}") } else { g.item(index, key: "tab ${tab.key}") } } else { interact(disabled: leaving, key: "tab ${tab.key}") }
+  // Hovered is judged by position, because the × inside takes the hover while the pointer is on it, and the tab is still under the pointer.
+  let box = boxOf(it)
+  let over = !leaving && !strip.dragging && mouseX() >= box.x && mouseX() < box.x + box.w && mouseY() >= box.y && mouseY() < box.y + box.h
+  if !leaving {
+    it.describe(.Tab, tab.label, selected: active)
+    // A press on × belongs to the ×, so closing a tab doesn't first make it active.
+    if it.pressed {
+      act = Some(.Pick(index))
+      strip.pressed = tab.key
+      strip.pressX = mouseX()
+      strip.grabX = mouseX() - box.x
+    }
+    if over && mousePressed(button: .Middle) { act = Some(.Close(index)) }
+    if over && mousePressed(button: .Right) { act = Some(.Menu { index, x: mouseX(), y: mouseY() }) }
+    if over { strip.hovered = tab.key }
+  }
+  let hover = if over { 1.0 - on } else { 0.0 }
+  let w = width.round()
+  Box(width: .Fixed(w), height: .Fixed(tall), padX: 4, padY: 2, offsetX: offset, background: COLOR_CLEAR.mix(ground, on), border: if it.focusVisible { COLOR_FOCUS } else { COLOR_CLEAR }, corners: Some(Corners { topLeft: 10.0, topRight: 10.0, bottomRight: 0.0, bottomLeft: 0.0 })) {
+    if on >= 0.01 {
+      // Cut where the row is, so the corners of a tab scrolled out of sight don't show past the strip.
+      Absolute(x: -(FLARE * on).round(), y: tall - FLARE, clip: true) { Flare(right: false, on: on, surface: surface, ground: ground) }
+      Absolute(x: w, y: tall - FLARE, clip: true) { Flare(right: true, on: on, surface: surface, ground: ground) }
+    }
+    // Nothing in a tab clips sideways, so its texts can be shortened to the room they're given.
+    // As far in on the right, to the ×'s glyph, as the left is to the icon or name, and the ×'s own square kept off the pill's edge.
+    Box(padLeft: 8, padRight: 6, gap: 6, alignY: .Center, background: COLOR_CLEAR.mix(COLOR_GLOW, hover), radius: 6.0) {
+      let ink = COLOR_MUTED.mix(COLOR_TEXT, on.max(hover))
+      // What's in it is the strip's `content`: a box that grows, which nothing clips sideways, so its texts can shorten.
+      Box(width: .Grow, height: .Fit, alignY: .Center) {
+        content(tab, TabLook { on, hovered: over, ink, faint: COLOR_FAINT.mix(COLOR_MUTED, on.max(hover)) })
+      }
+      // ×, in a slot that's always there, so nothing shifts when it shows. An unsaved tab has its dot there until the pointer's on it.
+      let shown = if tab.unsaved && !over { 0.0 } else { on.max(if over { 1.0 } else { 0.0 }) }
+      let close = interact(disabled: leaving || (shown < 0.01 && !tab.unsaved), key: "close tab ${tab.key}")
+      // An unsaved tab's dot is its × too, as the × takes its place under the pointer.
+      if !leaving && (shown >= 0.01 || tab.unsaved) { close.describe(.Button, "Close ${tab.label}") }
+      Box(width: .Fixed(20.0), height: .Fixed(20.0), alignX: .Center, alignY: .Center, background: if close.hovered { if on > 0.5 { COLOR_HAIRLINE } else { COLOR_GLOW } } else { COLOR_CLEAR }, radius: 4.0) {
+        if shown >= 0.01 {
+          Icon(.Close, size: 12.0, color: COLOR_CLEAR.mix(if close.hovered { COLOR_TEXT } else { COLOR_MUTED }, shown))
+        } else if tab.unsaved {
+          Box(width: .Fixed(8.0), height: .Fixed(8.0), background: ink, radius: 4.0) {}
+        }
+      }
+      if close.clicked && (shown >= 0.01 || tab.unsaved) { act = Some(.Close(index)) }
+    }
+  }
+  // After a rest on it: its whole name and its tip, under it.
+  if !leaving && !tab.tip.isEmpty() && strip.rest.on("tab ${tab.key}", over && !mouseDown()) {
+    Anchored(to: it.id, side: .Below, align: .Start, gap: 6.0) {
+      Box(width: .Fit, height: .Fit, padX: 9, padY: 6, gap: 3, direction: .Column, background: COLOR_RAISED, border: COLOR_EDGE, radius: CONTROL_RADIUS, shadow: TOOLTIP_SHADOW) {
+        Text(tab.label, font: .SansMedium(12), color: COLOR_TEXT, lineHeight: 16)
+        Text(tab.tip, font: .Mono(11), color: COLOR_MUTED, lineHeight: 14)
+      }
+    }
+  }
+  return act
+}
+
+// A tab's marks: a dot in each colour.
+component TabMarks(marks: List<TabMark>) {
+  for m in marks {
+    if let icon = m.icon { Icon(icon, size: 9.0, color: m.color, stroke: 1.8) } else { Box(width: .Fixed(6.0), height: .Fixed(6.0), background: m.color, radius: 3.0) {} }
+  }
+}
+
+// What a tab shows unless the strip's given something else: its icon, its name, shortened in the middle, and its count, over its marks and
+// its second line. A strip's own `content` can draw this and add to it.
+pub component TabContent(tab: TabLabel, look: TabLook) {
+  Box(width: .Grow, height: .Fit, gap: 6, alignY: .Center) {
+    if let icon = tab.icon { Icon(icon, size: 14.0, color: look.ink) }
+    let second = !tab.detail.isEmpty()
+    Box(width: .Grow, height: .Fit, gap: 2, direction: .Column) {
+      Box(width: .Grow, height: .Fit, gap: 5, alignY: .Center) {
+        if !second { TabMarks(tab.marks) }
+        Text(tab.label, font: if look.on > 0.5 { .SansMedium(13) } else { .Sans(13) }, color: look.ink, lineHeight: 16, shorten: .Middle)
+        if tab.count > 0 { Text("${tab.count}", font: .Mono(11), color: COLOR_DANGER, lineHeight: 14) }
+      }
+      if second {
+        Box(width: .Grow, height: .Fit, gap: 5, alignY: .Center) {
+          TabMarks(tab.marks)
+          Text(tab.detail, font: .Mono(11), color: look.faint, lineHeight: 14, shorten: .End)
+        }
+      }
+    }
+  }
+}
+
+// How tall a strip's tabs are: taller when any has a second line.
+fn tabTall(tabs: List<TabLabel>): float { return if tabs.any(t => !t.detail.isEmpty()) { TAB_TALL } else { TAB_HEIGHT } }
+
+// The strip, `height` tall as it slides open and closed, with `tabs` on its floor and the one at `active` joined to what's under it.
+// Declare it every frame while it's open. `least` is the narrowest a tab gets before the row scrolls; tabs with a second line want about 120.
+// What's in each tab is `TabContent` unless a block says otherwise, as `TabStrip(strip, tabs, active, height: h) { tab, look => ... }`,
+// which draws whatever it likes between the tab's edge and its × slot; the strip keeps the rest: the tab's fill and corners, the ×,
+// picking, closing, dragging, scrolling, the keyboard and the tip.
+// Returns what was done to it.
+pub component TabStrip(strip: Strip, tabs: List<TabLabel>, active: int, height: float, least: float = TAB_LEAST, surface: Color = COLOR_RAISED, ground: Color = COLOR_GROUND, content: TabView = TabContent): TabAct? {
+  var act: TabAct? = None
+  var moving = false
+  let tall = tabTall(tabs)
+  strip.hovered = ""
+  let whole = interact(key: "tab strip")
+  let outer = laidOut(whole)
+  let n = tabs.length.max(1)
+  // The room the tabs share: the strip minus its padding and the + after them.
+  let room = (if outer.w > 0.0 { outer.w } else { float(surfaceWidth()) }) - 2.0 * STRIP_PAD - 28.0 - TAB_GAP
+  let overflow = float(n) * least + float(n - 1) * TAB_GAP > room
+  let target = if overflow { least } else { ((room - float(n - 1) * TAB_GAP) / float(n)).floor().clamp(least, TAB_MOST.max(least)) }
+  let width = strip.slot.toward(target)
+  if !strip.slot.resting() { moving = true }
+  let activeKey = tabs.get(active)?.key ?? ""
+  // Room for the row when it scrolls: the strip minus the divider, the chevron and the +.
+  let visible = room - 64.0 - 2.0 * float(SCROLL_PAD)
+  let total = float(tabs.length) * (width + TAB_GAP) - TAB_GAP
+  if overflow {
+    if activeKey != strip.activeKey || visible != strip.room {
+      let x = float(active) * (width + TAB_GAP)
+      if x < strip.scroll { strip.scroll = x }
+      if x + width > strip.scroll + visible { strip.scroll = x + width - visible }
+    }
+    strip.scroll = strip.scroll.clamp(0.0, (total - visible).max(0.0))
+  } else {
+    strip.scroll = 0.0
+  }
+  strip.activeKey = activeKey
+  strip.room = visible
+  let group = roving(count: tabs.length, key: "tab group")
+  group.setCurrent(active)
+  // A press on a tab that then moves far enough becomes a drag, and it lands where it's let go.
+  if strip.pressed != "" && !strip.dragging && mouseDown() && (mouseX() - strip.pressX).abs() > DRAG_AFTER && tabs.length > 1 { strip.dragging = true }
+  let dragged = if strip.dragging { tabs.find(t => t.key == strip.pressed) } else { None }
+  let from = if let d = dragged { tabs.indexOf(d) ?? -1 } else { -1 }
+  Box(width: .Grow, height: .Fixed(height.round()), padX: int(STRIP_PAD), alignY: .End, background: surface, clipY: true) {
+    let row = interact(key: "tab row")
+    let rowBox = laidOut(row)
+    if overflow && smoothWheel() != 0.0 && mouseY() >= outer.y && mouseY() < outer.y + outer.h {
+      strip.scroll = (strip.scroll - smoothWheel() * 40.0).clamp(0.0, (total - visible).max(0.0))
+    }
+    if from >= 0 {
+      let left = rowBox.x + (if overflow { float(SCROLL_PAD) } else { 0.0 }) - strip.scroll
+      strip.landing = int((mouseX() - strip.grabX + width / 2.0 - left) / (width + TAB_GAP)).clamp(0, tabs.length - 1)
+    }
+    // It always clips, as a box that clips can be narrower than what's in it: so a row laid out for more room than there is, as on the
+    // first frame or when the window narrows, doesn't widen the strip, and the strip measures the room it really has.
+    // The scroll is this box's, as an offset moves what's in a box only when that box clips.
+    Box(width: if overflow { .Grow } else { .Fit }, height: .Fixed(tall), padX: if overflow { SCROLL_PAD } else { 0 }, alignY: .End, clipX: true, offsetX: -strip.scroll) {
+      Box(width: .Fit, height: .Fixed(tall), alignY: .End) {
+        let others = if from >= 0 { tabs.filter(t => t.key != strip.pressed) } else { tabs }
+        var first = true
+        for k in 0..others.length + 1 {
+          // A gap opens where a dragged tab would land as it's dragged there, and closes again behind it.
+          if from >= 0 {
+            let open = ease("tab landing ${k}", strip.landing == k)
+            if open > 0.0 && open < 1.0 { moving = true }
+            if open >= 0.01 { Box(width: .Fixed(((width + TAB_GAP) * open).round()), height: .Fixed(1.0)) {} }
+          }
+          for leaving in strip.closing.freeze() {
+            if leaving.at == k {
+              let left = ease("tab grow ${leaving.tab.key}", on: false)
+              if left > 0.0 { moving = true }
+              if !first { Box(width: .Fixed((TAB_GAP * left).round()), height: .Fixed(1.0)) {} }
+              // It fades as it shrinks, so its name doesn't hang past it once it's narrower than that.
+              Opacity(left) { let _ = StripTab(strip, leaving.tab, -1, active: false, width: width * left, tall: tall, content: content, surface: surface, ground: ground, leaving: true) }
+            }
+          }
+          if k == others.length { break }
+          let tab = others[k]
+          // Its index among all the tabs: the dragged one is left out of `others`, so tabs after it are one further on.
+          let index = if from >= 0 && k >= from { k + 1 } else { k }
+          let grow = ease("tab grow ${tab.key}", on: true, from: 0.0)
+          let on = ease("tab ${tab.key}", index == active)
+          if grow < 1.0 || (on > 0.0 && on < 1.0) { moving = true }
+          if !first { Box(width: .Fixed((TAB_GAP * grow).round()), height: .Fixed(1.0)) {} }
+          first = false
+          var offset = 0.0
+          if strip.settling == tab.key {
+            let t = ease("tab settle ${tab.key} ${strip.settleGen}", on: true, from: 0.0)
+            offset = strip.settleFrom * (1.0 - t)
+            if t >= 1.0 { strip.settling = "" } else { moving = true }
+          }
+          if let did = StripTab(strip, tab, index, active: index == active, width: width * grow, tall: tall, content: content, surface: surface, ground: ground, offset: offset, group: group) { act = Some(did) }
+        }
+      }
+    }
+    // Closing tabs that have shrunk away are dropped.
+    let gone = strip.closing.freeze().filter(l => ease("tab grow ${l.tab.key}", on: false) < 0.01)
+    if !gone.isEmpty() {
+      let kept = strip.closing.freeze().filter(l => !gone.contains(l))
+      strip.closing.clear()
+      for l in kept { strip.closing.push(l) }
+    }
+    if overflow {
+      Box(width: .Fit, height: .Fixed(tall), gap: 2, alignY: .Center) {
+        Box(width: .Fixed(5.0), height: .Fixed(16.0)) { Box(width: .Fixed(1.0), height: .Fixed(16.0), background: COLOR_HAIRLINE) {} }
+        let all = interact(key: "all tabs")
+        all.describe(.Button, "All tabs")
+        Box(width: .Fixed(28.0), height: .Fixed(28.0), alignX: .Center, alignY: .Center, background: if all.hovered { COLOR_GLOW } else { COLOR_CLEAR }, radius: 6.0) {
+          Icon(.ChevronDown, size: 16.0, color: if all.hovered { COLOR_TEXT } else { COLOR_MUTED })
+        }
+        if all.clicked {
+          let at = boxOf(all)
+          act = Some(.ShowAll { x: at.x, y: at.y + at.h + 4.0 })
+        }
+      }
+    } else if !tabs.isEmpty() {
+      Box(width: .Fixed(TAB_GAP), height: .Fixed(1.0)) {}
+    }
+    // +, a square as the chevron is, level with the tabs; with none, in the middle of the strip, level with what's beside it.
+    Box(width: .Fixed(28.0), height: .Fixed(if tabs.isEmpty() { height.round() } else { tall }), alignY: .Center) {
+      let add = interact(key: "new tab")
+      add.describe(.Button, "New tab")
+      Box(width: .Fixed(28.0), height: .Fixed(28.0), alignX: .Center, alignY: .Center, background: if add.hovered { COLOR_GLOW } else { COLOR_CLEAR }, radius: 6.0) {
+        Icon(.Plus, size: 16.0, color: if add.hovered { COLOR_TEXT } else { COLOR_MUTED })
+      }
+      if add.clicked { act = Some(.Add) }
+    }
+    // The dragged tab, lifted off the strip as a pill that follows the pointer along it.
+    if let d = dragged {
+      let x = (mouseX() - strip.grabX - outer.x).clamp(STRIP_PAD, (outer.w - STRIP_PAD - width).max(STRIP_PAD))
+      Absolute(x: x, y: height - tall + 2.0) {
+        Box(width: .Fixed(width.round()), height: .Fixed(tall - 4.0), padLeft: 9, padRight: 4, alignY: .Center, background: COLOR_HAIRLINE, border: COLOR_EDGE, radius: 6.0, shadow: LIFTED_SHADOW, clipX: true) {
+          Box(width: .Grow, height: .Fit, alignY: .Center) { content(d, TabLook { on: 0.0, hovered: true, ink: COLOR_TEXT, faint: COLOR_MUTED, lifted: true }) }
+        }
+      }
+    }
+  }
+  // Letting go: a drag lands where it's over, its tab settling there from the pointer; without a drag it was only a press.
+  if strip.pressed != "" && !mouseDown() {
+    if strip.dragging && from >= 0 {
+      let to = strip.landing
+      if to != from { act = Some(.Move { from, to }) }
+      let rowLeft = laidOut(whole).x + STRIP_PAD + (if overflow { float(SCROLL_PAD) } else { 0.0 }) - strip.scroll
+      strip.settling = strip.pressed
+      strip.settleFrom = (mouseX() - strip.grabX) - (rowLeft + float(to) * (width + TAB_GAP))
+      strip.settleGen += 1
+    }
+    strip.pressed = ""
+    strip.dragging = false
+  }
+  // The arrow keys moved the tabs' Tab stop to another tab, which is picked, as a tab strip's arrows do.
+  if act == None && group.current() != active { act = Some(.Pick(group.current())) }
+  if !strip.closing.isEmpty() { moving = true }
+  strip.moving = moving
+  return act
+}

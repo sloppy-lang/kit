@@ -1,0 +1,160 @@
+// Cuts up real files and checks what has to hold for any text at all: `fuzz FILES SEED`.
+//
+// - Tokens cover every byte in order.
+// - Going a line at a time gives the same tokens as the whole text at once.
+// - Redoing only the lines after an edit, until the state matches again, gives what starting over does.
+
+import highlight { Token, State, START, highlight, highlightLine, stateFor }
+import std/fs
+
+mutable type Random = { var seed: int }
+
+// A number from 0 up to `below`.
+fn Random.below(self, below: int): int {
+  self.seed = self.seed *% 6364136223846793005 +% 1442695040888963407
+  return ((self.seed >> 33) & 0x7FFFFFFF) % below
+}
+
+// What's most likely to upset it.
+let NASTY = ["\"", "\"\"\"", "`", "```", "\${", "}", "{", "'", "\\", "/*", "*/", "//", "\n", ".sql {", ".", "$t$", "--", "schema {", "\r\n", "é", "😀", "0x", "1e", "?.", "\t", "<", "<<EOF", "EOF", "#", "- ", "> ", "~~~", "[a](", "**", "'''", "$(", "$"]
+
+let OTHER_LANGUAGES = ["x.sql", "x.md", "x.c", "x.sh", "x.json", "x.toml"]
+
+fn main(args: List<string>) {
+  let random = Random { seed: args[1].toInt().expect("a seed") }
+  var texts = 0
+  var tokens = 0
+  var edits = 0
+  for path in fs.readText(args[0]).expect("a list of files").lines() {
+    let bytes = fs.readBytes(path).expect("a file")
+    checkLines(bytes.toTextLossy())
+    for round in 0..5 {
+      let text = cutUp(bytes, round, random)
+      tokens += checkCovered(text)
+      checkLines(text)
+      edits += checkEdits(text, random)
+      for start in OTHER_LANGUAGES.map(path => stateFor(path) ?? START) {
+        tokens += checkCovered(text, start: start)
+        checkLines(text, start: start)
+        edits += checkEdits(text, random, start: start)
+      }
+      texts += 1
+    }
+  }
+  // Nothing about these depends on what's in the files.
+  for _ in 0..50 {
+    let noise = MutList.empty<int>()
+    for _ in 0..random.below(2000) { noise.push(random.below(256)) }
+    let text = Bytes.new(noise.freeze()).toTextLossy()
+    tokens += checkCovered(text)
+    checkLines(text)
+    edits += checkEdits(text, random)
+    for start in OTHER_LANGUAGES.map(path => stateFor(path) ?? START) {
+      tokens += checkCovered(text, start: start)
+      checkLines(text, start: start)
+    }
+    texts += 1
+  }
+  let deep = `"${`.repeat(5000)
+  tokens += checkCovered(deep)
+  tokens += checkCovered("\"\${\n".repeat(500))
+  tokens += checkCovered("```\n".repeat(500))
+  tokens += checkCovered("/*".repeat(5000))
+  texts += 3
+  print("${texts} texts, ${tokens} tokens, ${edits} edits")
+}
+
+// A few kilobytes of a file, cut anywhere, even in the middle of a character.
+fn cutUp(bytes: Bytes, round: int, random: Random): string {
+  let size = bytes.length
+  if size == 0 { return "" }
+  let from = random.below(size)
+  let piece = bytes.slice(from, to: (from + random.below(4000)).min(size))
+  let text = piece.toTextLossy()
+  if round == 0 { return text }
+  // And with bits of syntax dropped into it.
+  let parts = MutList.empty<string>()
+  for line in text.split("\n") {
+    parts.push(line)
+    if random.below(4) == 0 { parts.push(NASTY[random.below(NASTY.length)]) }
+    parts.push("\n")
+  }
+  return parts.freeze().join("")
+}
+
+fn checkCovered(text: string, start: State = START): int {
+  let tokens = highlight(text, start: start)
+  var next = 0
+  for token in tokens {
+    assert token.at == next
+    assert token.length > 0
+    next += token.length
+    // A token that cuts a character in half would panic here.
+    let _ = text.slice(token.at, to: next)
+  }
+  assert next == text.length
+  return tokens.length
+}
+
+fn checkLines(text: string, start: State = START) {
+  let whole = highlight(text, start: start)
+  var state = start
+  var offset = 0
+  var t = 0
+  for line in text.split("\n") {
+    let result = highlightLine(line, state)
+    for token in result.tokens {
+      assert whole[t] == Token { kind: token.kind, at: offset + token.at, length: token.length }
+      t += 1
+    }
+    state = result.state
+    offset += line.length + 1
+    if offset <= text.length { t += 1 }
+  }
+  assert t == whole.length
+}
+
+// What an editor does: it keeps each line's tokens and state, and after an edit stops as soon as a line's state is what it was.
+fn checkEdits(text: string, random: Random, start: State = START): int {
+  let lines = text.split("\n").toMut()
+  let tokens = MutList.empty<List<Token>>()
+  let states = MutList.empty<State>()
+  var state = start
+  for line in lines.freeze() {
+    let result = highlightLine(line, state)
+    tokens.push(result.tokens)
+    states.push(result.state)
+    state = result.state
+  }
+  for _ in 0..4 {
+    let edited = random.below(lines.length)
+    let line = lines[edited]
+    lines[edited] = editLine(line, random)
+    var at = edited
+    var before = if edited == 0 { start } else { states[edited - 1] }
+    while at < lines.length {
+      let result = highlightLine(lines[at], before)
+      let same = result.state == states[at]
+      tokens[at] = result.tokens
+      states[at] = result.state
+      before = result.state
+      at += 1
+      if same { break }
+    }
+    // Starting over has to agree on all of it.
+    var fresh = start
+    for i, again in lines.freeze() {
+      let result = highlightLine(again, fresh)
+      assert result.tokens == tokens[i]
+      assert result.state == states[i]
+      fresh = result.state
+    }
+  }
+  return 4
+}
+
+fn editLine(line: string, random: Random): string {
+  let nasty = NASTY[random.below(NASTY.length)].replace("\n", " ")
+  // Only at the start or the end, since a random place might be in the middle of a character.
+  return if random.below(2) == 0 { "${nasty}${line}" } else { "${line}${nasty}" }
+}

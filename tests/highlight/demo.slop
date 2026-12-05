@@ -1,0 +1,30 @@
+// Prints a file with colours, in any terminal, whichever language it is: `sloppy run tests/highlight/demo.slop FILE`.
+
+import highlight { Kind, START, highlight, stateFor }
+import std/fs
+import std/io { stdout }
+
+fn colour(kind: Kind): string {
+  return match kind {
+    .Plain | .Punctuation => "0"
+    .Keyword => "35"
+    .TypeName => "36"
+    .FunctionName => "34"
+    .Field => "37"
+    .Text => "32"
+    .Interpolation => "1;33"
+    .Number | .Character => "33"
+    .Comment => "2"
+    .Operator => "37"
+    .Invalid => "41"
+  }
+}
+
+fn main(args: List<string>): Result<void, Error> {
+  let text = try fs.readText(args[0])
+  for token in highlight(text, start: stateFor(args[0], firstLine: text.lines().first() ?? "") ?? START) {
+    stdout.write("\e[${colour(token.kind)}m${text.slice(token.at, to: token.at + token.length)}\e[0m")
+  }
+  stdout.flush()
+  return Ok()
+}

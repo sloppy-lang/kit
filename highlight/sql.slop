@@ -1,0 +1,161 @@
+// SQL, in a file of its own or in a `.sql { ... }` or `schema { ... }` block. The only differences in a block are that it ends at a `}` and has Sloppy in its `${...}`.
+// Where a string, a comment or a dollar quote ends must match the compiler's `sql_block_end`, so a `}` in one of those doesn't end the block.
+
+// `word` is in lower case. This is only for colour, so a missing keyword just stays plain.
+fn isSqlKeyword(word: string): bool {
+  return word is "select" | "from" | "where" | "insert" | "into" | "values" | "update" | "set" | "delete" | "returning" | "join" | "left" | "right"
+    | "inner" | "outer" | "cross" | "full" | "natural" | "lateral" | "on" | "using" | "and" | "or" | "not" | "null" | "as" | "order" | "by" | "group" | "having" | "limit" | "offset"
+    | "asc" | "desc" | "distinct" | "union" | "intersect" | "except" | "all" | "exists" | "in" | "is" | "like" | "ilike" | "glob" | "between" | "case" | "when" | "then" | "else" | "end"
+    | "begin" | "commit" | "rollback" | "transaction" | "create" | "drop" | "alter" | "add" | "rename" | "to" | "table" | "index" | "view" | "type" | "schema" | "sequence" | "trigger"
+    | "function" | "returns" | "language" | "column" | "primary" | "key" | "foreign" | "references" | "unique" | "check" | "default" | "constraint" | "conflict" | "do" | "nothing"
+    | "with" | "recursive" | "if" | "true" | "false" | "enum" | "cascade" | "restrict" | "any" | "for" | "cast" | "over" | "partition" | "strict" | "autoincrement" | "replace" | "ignore"
+    | "temp" | "temporary" | "pragma" | "explain" | "analyze" | "vacuum" | "truncate" | "grant" | "revoke" | "generated" | "always" | "stored" | "virtual" | "without"
+}
+
+fn isSqlType(word: string): bool {
+  return word is "int" | "int2" | "int4" | "int8" | "integer" | "bigint" | "smallint" | "serial" | "bigserial" | "text" | "varchar" | "char" | "character" | "varying" | "boolean" | "bool"
+    | "real" | "double" | "precision" | "float" | "float4" | "float8" | "numeric" | "decimal" | "date" | "time" | "timestamp" | "timestamptz" | "interval" | "uuid" | "json" | "jsonb"
+    | "bytea" | "blob"
+}
+
+fn Scanner.sql(self, inBlock: bool) {
+  let c = self.peek(0)
+  let d = self.peek(1)
+  match c {
+    '}' if inBlock => {
+      self.emit(.Plain)
+      self.at += 1
+      self.emit(.Punctuation)
+      self.close()
+    }
+    '\'' | '"' => {
+      self.emit(.Plain)
+      self.at += 1
+      self.frames.push(.InSqlQuote(c))
+    }
+    '-' if d == '-' => {
+      self.emit(.Plain)
+      self.at = self.line.length
+      self.emit(.Comment)
+    }
+    '/' if d == '*' => {
+      self.emit(.Plain)
+      self.at += 2
+      self.frames.push(.InSqlComment { depth: 1 })
+    }
+    '$' => self.sqlDollarStart(d, inBlock)
+    ' ' | '\t' | '\r' => self.at += 1
+    '0'..='9' => self.numberHere()
+    _ => if isWordStart(c) { self.sqlWord() } else { self.symbolHere(c) }
+  }
+}
+
+fn Scanner.sqlWord(self) {
+  let word = self.wordHere().lower(ascii: true)
+  self.emit(if isSqlKeyword(word) { .Keyword } else if isSqlType(word) { .TypeName } else if self.peek(0) == '(' { .FunctionName } else { .Plain })
+}
+
+fn Scanner.sqlDollarStart(self, d: Char, inBlock: bool) {
+  if d == '{' && inBlock {
+    self.emit(.Plain)
+    self.at += 2
+    self.emit(.Interpolation)
+    self.open(.Code { braces: 0 })
+    return
+  }
+  self.emit(.Plain)
+  // `$tag$ ... $tag$`, where `$1` isn't one.
+  var ahead = 1
+  while self.peek(ahead) is 'a'..='z' | 'A'..='Z' | '_' { ahead += 1 }
+  if self.peek(ahead) == '$' {
+    let tag = self.line.slice(self.at, to: self.at + ahead + 1)
+    self.at += ahead + 1
+    self.frames.push(.InSqlDollar(tag))
+    return
+  }
+  self.at += 1
+  if d.isAsciiDigit() {
+    while self.peek(0).isAsciiDigit() { self.at += 1 }
+    self.emit(.Number)
+  } else {
+    self.emit(.Operator)
+  }
+}
+
+fn Scanner.sqlDollar(self, tag: string) {
+  if let close = self.line.indexOf(tag, from: self.at) {
+    self.at = close + tag.length
+    self.emit(.Text)
+    self.frames.pop()
+  } else {
+    self.at = self.line.length
+    self.emit(.Text)
+  }
+}
+
+// A string's quote, or a name's, as `"Order"` is one.
+fn Scanner.sqlQuote(self, quote: Char) {
+  let kind = if quote == '"' { Kind.Field } else { Kind.Text }
+  for at, c in self.line.chars(from: self.at) {
+    if c == quote {
+      self.at = at + 1 // `''` closes it and opens it again, which comes to the same thing
+      self.emit(kind)
+      self.frames.pop()
+      return
+    }
+  }
+  self.at = self.line.length
+  self.emit(kind)
+}
+
+fn Scanner.sqlComment(self, depth: int) {
+  let open = self.skipComment(depth)
+  self.emit(.Comment)
+  if open == 0 {
+    self.frames.pop()
+  } else {
+    self.frames.set(self.frames.length - 1, .InSqlComment { depth: open })
+  }
+}
+
+// Where the `{` of `.sql {` or `.sql<User> {` is, or -1. It has to be on the same line. Without a type, what's after it has to start as
+// SQL does, as the compiler has it. A line can't see the next, so a `{` at the end of one is taken to start a query.
+fn Scanner.sqlBlockOpen(self): int {
+  var ahead = self.pastSpaces(0)
+  if self.peek(ahead) == '{' { return if self.startsSql(ahead + 1) { self.at + ahead } else { -1 } }
+  if self.peek(ahead) == '<' {
+    ahead += 1
+    while self.peek(ahead) != '>' {
+      let c = self.peek(ahead)
+      if !(isWordPart(c) || c is '.' | ' ') { return -1 }
+      ahead += c.byteLength()
+    }
+    ahead = self.pastSpaces(ahead + 1)
+  }
+  return if self.peek(ahead) == '{' { self.at + ahead } else { -1 }
+}
+
+fn Scanner.startsSql(self, from: int): bool {
+  let ahead = self.pastSpaces(from)
+  let rest = self.line.slice(self.at + ahead)
+  if rest.isEmpty() || rest.startsWith("(") || rest.startsWith("$") || rest.startsWith("--") || rest.startsWith("/*") { return true }
+  var end = 0
+  while (rest.peek(end) ?? ' ').isAsciiLetter() { end += 1 }
+  if end == 0 || !((rest.peek(end) ?? ' ') is ' ' | '\t' | '\r' | '*' | ';' | '}') { return false }
+  return rest.slice(0, to: end).lower(ascii: true) is "select" | "insert" | "update" | "delete" | "with" | "values" | "table" | "create" | "alter" | "drop"
+    | "truncate" | "begin" | "start" | "commit" | "rollback" | "end" | "abort" | "savepoint" | "release" | "set" | "reset" | "show" | "explain"
+    | "analyze" | "vacuum" | "pragma" | "checkpoint" | "lock" | "merge" | "replace" | "upsert" | "grant" | "revoke" | "comment" | "copy" | "call"
+    | "do" | "listen" | "notify" | "unlisten" | "refresh" | "reindex" | "cluster" | "discard" | "prepare" | "execute" | "deallocate" | "declare"
+    | "fetch" | "move" | "close" | "attach" | "detach" | "load"
+}
+
+// The same for `schema {` or `schema sqlite {`, either one optionally with a database's name first, as in `schema Orders {`.
+fn Scanner.schemaBlockOpen(self): int {
+  var ahead = self.pastSpaces(0)
+  if self.peek(ahead) >= 'A' && self.peek(ahead) <= 'Z' {
+    while isWordPart(self.peek(ahead)) { ahead += 1 }
+    ahead = self.pastSpaces(ahead)
+  }
+  if self.line.slice(self.at + ahead).startsWith("sqlite") { ahead = self.pastSpaces(ahead + 6) }
+  return if self.peek(ahead) == '{' { self.at + ahead } else { -1 }
+}

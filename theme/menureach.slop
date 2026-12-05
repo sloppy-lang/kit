@@ -1,0 +1,28 @@
+// How much room a menu needs with any of its submenus open, computed as the menu does, for a tool that gives a menu its own surface.
+import std/gooey.*
+
+// The menu's own width and height, how far down from the menu's top any open submenu reaches (at least the menu's height), and the widest
+// submenu's width.
+pub type MenuReach = { width: float, height: float, reach: float, sub: float }
+
+pub fn menuReach<T>(items: List<MenuItem<T>>): MenuReach {
+  let (w, h) = menuSize(items)
+  var reach = h
+  var sub = 0.0
+  for i, entry in items {
+    if entry.sub.isEmpty() { continue }
+    let (sw, sh) = menuSize(entry.sub)
+    sub = sub.max(sw)
+    reach = reach.max(itemTop(items, i) - MENU_PAD - 1.0 + sh)
+  }
+  return MenuReach { width: w, height: h, reach, sub }
+}
+
+test "a menu's reach takes in the submenu furthest down" {
+  let items: List<MenuItem<int>> = [menuItem("a", 1), submenu("b", [menuItem("c", 2), menuItem("d", 3), menuItem("e", 4)])]
+  let reach = menuReach(items)
+  assert reach.width == MENU_MIN_W
+  assert reach.height == 2.0 * 28.0 + 2.0 + 2.0 * 5.0
+  assert reach.reach == 30.0 + 3.0 * 28.0 + 2.0 * 2.0 + 2.0 * 5.0
+  assert reach.sub == MENU_MIN_W
+}

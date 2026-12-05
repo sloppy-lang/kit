@@ -1,0 +1,63 @@
+// A question that has to be answered before anything else.
+import std/gooey.*
+
+pub let DIALOG_WIDTH = 420.0
+pub let SCRIM = Color(0x00000059)
+let DIALOG_MARGIN = 16.0
+
+// One of a dialog's answers. A `primary` one is the white button, for the answer that's usually wanted; a `danger` one has red text, for
+// what can't be undone.
+pub type Choice<T> = { label: string, action: T, kind: ButtonKind = .Outline, danger: bool = false }
+
+pub fn choice<T>(label: string, action: T, primary: bool = false, danger: bool = false): Choice<T> {
+  return Choice { label, action, kind: if primary { .Primary } else { .Outline }, danger }
+}
+
+// Over a scrim that covers the window, a panel with a title, then `subject`, a name it's about on a line of its own and shortened in the
+// middle to fit, then `detail`, wrapping, and the choices in a row at the end, as they're listed. Returns the answer when there is one:
+// Esc or a press on the scrim is `cancel`. It's modal: the keyboard starts on choice `start`, Tab and the arrow keys stay among the
+// choices, and Enter or Space answers with the one that has the focus. What's under it should take no keys while `modalShown()`.
+// It's as wide as `width`, or the window less a margin each side.
+pub component Dialog<T>(key: string, title: string, choices: List<Choice<T>>, cancel: T, subject: string = "", detail: string = "", width: float = DIALOG_WIDTH, start: int = 0): T? {
+  var answer: T? = None
+  let state = kept(key: "dialog ${key}")
+  let fresh = !state.bool("shown")
+  state.setBool("shown", to: true)
+  for p in keyPresses() {
+    match p.key {
+      .Escape => answer = Some(cancel)
+      .Left => focusPrevious()
+      .Right => focusNext()
+      _ => {}
+    }
+  }
+  let motion = panelMotion("dialog ${key}", shown: true)
+  let wide = float(surfaceWidth())
+  let w = width.min(wide - 2.0 * DIALOG_MARGIN).round()
+  Overlay(modal: true) {
+    let scrim = interact(key: "dialog scrim ${key}")
+    Opacity(alpha: motion.alpha) {
+      Box(width: .Fixed(wide), height: .Fixed(float(surfaceHeight())), alignX: .Center, alignY: .Center, background: SCRIM) {
+        let panel = interact(key: "dialog ${key}")
+        Box(width: .Fit, height: .Fit, offsetY: motion.slide) {
+          Panel(width: w, pad: 16, gap: 16) {
+            Box(width: .Grow, height: .Fit, gap: 6, direction: .Column) {
+              Paragraph(title, font: .SansMedium(15), color: COLOR_TEXT, lineHeight: 20)
+              if !subject.isEmpty() { Text(oneLine(subject), font: .Sans(13), color: COLOR_TEXT, lineHeight: 18, shorten: .Middle) }
+              if !detail.isEmpty() { Paragraph(detail, font: .Sans(13), color: COLOR_MUTED, lineHeight: 18) }
+            }
+            Box(width: .Grow, height: .Fit, gap: 8, alignX: .End) {
+              for i, c in choices {
+                let it = interact(key: "choice ${c.label}", focusable: true)
+                if fresh && i == start { focusOn(it.id) }
+                if TextButton(c.label, kind: c.kind, danger: c.danger, interaction: Some(it)) { answer = Some(c.action) }
+              }
+            }
+          }
+        }
+        if scrim.pressed && !panel.hovered { answer = Some(cancel) }
+      }
+    }
+  }
+  return answer
+}

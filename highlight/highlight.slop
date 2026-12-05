@@ -1,0 +1,560 @@
+// Colours source for an editor, one line at a time, for Sloppy here, and what `languages.slop` and `sql.slop` add.
+//
+// `highlightLine(line, state)` gives a line's tokens and the state the next line starts in. After an edit, an editor only carries on until a
+// line's new state equals its old one. `highlight(text)` does a whole text, including its line breaks.
+//
+// Tokens cover every byte in order, with nothing left out or overlapping, whatever the text is. Half-typed code is the normal case here, so nothing
+// is an error. A word's kind is a good guess from its neighbours, since this has no parser: `examples/editor/test.sh` holds every token boundary and
+// class to what the compiler's own lexer does, on every `.slop` file in the repo.
+
+pub type Kind =
+  | Plain // spaces, names, and whatever else isn't coloured
+  | Keyword
+  | TypeName
+  | FunctionName
+  | Field
+  | Text // a string, from its quote up to any `${`
+  | Interpolation // the `${` and the `}`
+  | Number
+  | Character
+  | Comment
+  | Operator
+  | Punctuation
+  | Invalid
+
+// `at` and `length` are in bytes. They count from the start of the line in `highlightLine`, and of the text in `highlight`.
+pub type Token = { kind: Kind, at: int, length: int }
+
+pub type LineResult = { tokens: List<Token>, state: State }
+
+// What's open at the end of a line, innermost last. Nothing open means ordinary code.
+type Frame =
+  | Code { braces: int } // inside a `${`, with this many `{` of its own still open
+  | InString
+  | InTriple
+  | InRawTriple
+  | InComment { depth: int }
+  | InSql
+  | InSqlQuote(Char)
+  | InSqlComment { depth: int }
+  | InSqlDollar(string)
+  // What other languages start in, and what they go on past a line with. `languages.slop` has them.
+  | InSqlFile
+  | MarkdownText
+  | InFence(string)
+  | CCode
+  | InCComment
+  | ShellCode
+  | InShellSingle
+  | InShellDouble
+  | InHeredoc(string)
+  | JsonCode
+  | TomlCode
+  | InTomlTriple(string)
+
+// The last thing that matters to the next word. It's in the state because `a.\n  b` is a field too.
+type Before =
+  | Other
+  | Dot
+  | SafeDot
+  | FnWord
+  | LetWord
+
+// Lines with equal states go on to colour everything after them the same way.
+pub opaque type State = { frames: List<Frame>, before: Before }
+
+// What a text's first line starts in.
+pub let START = State { frames: [], before: .Other }
+
+let OUTERMOST = Frame.Code { braces: -1 }
+
+pub fn highlightLine(line: string, state: State): LineResult {
+  let tokens = MutList.empty()
+  let next = scanLine(line, state, 0, tokens)
+  return LineResult { tokens: tokens.freeze(), state: next }
+}
+
+pub fn highlight(text: string, start: State = START): List<Token> {
+  let tokens = MutList.empty()
+  let lines = text.split("\n")
+  var state = start
+  var offset = 0
+  for i, line in lines {
+    state = scanLine(line, state, offset, tokens)
+    offset += line.length
+    if i < lines.length - 1 {
+      tokens.push(Token { kind: lineBreakKind(state), at: offset, length: 1 })
+      offset += 1
+    }
+  }
+  return tokens.freeze()
+}
+
+fn lineBreakKind(state: State): Kind {
+  return if let frame = state.frames.last() { kindInside(frame) } else { .Plain }
+}
+
+fn kindInside(frame: Frame): Kind {
+  return match frame {
+    .InComment { depth: _ } | .InSqlComment { depth: _ } | .InCComment => .Comment
+    .InString | .InTriple | .InRawTriple | .InSqlDollar(_) | .InFence(_) | .InShellSingle | .InShellDouble | .InHeredoc(_) | .InTomlTriple(_) => .Text
+    .InSqlQuote(quote) => if quote == '"' { .Field } else { .Text }
+    _ => .Plain
+  }
+}
+
+// Words the lexer always treats as keywords. `examples/editor/test.sh` fails if this and the compiler's table disagree.
+fn isKeyword(word: string): bool {
+  return word is "fn" | "type" | "mutable" | "opaque" | "interface" | "pub" | "import" | "let" | "var"
+    | "if" | "else" | "match" | "for" | "in" | "while" | "return" | "break" | "continue" | "defer" | "try" | "with" | "is" | "assert" | "extern"
+    | "true" | "false"
+}
+
+fn isBuiltinType(word: string): bool {
+  return word is "int" | "float" | "string" | "bool" | "void"
+}
+
+// Near enough to the compiler, which takes letters of any script: past ASCII, anything but the blocks of symbols and punctuation, and
+// what it reports as looking like syntax or as invisible.
+fn isWordStart(c: Char): bool {
+  return match c {
+    'a'..='z' | 'A'..='Z' | '_' => true
+    _ => c.code() >= 0x80 && !isSymbol(c) && !isLookalike(c) && !isCurlyQuote(c)
+  }
+}
+
+// Latin-1's signs, general punctuation, arrows, mathematical and technical signs, shapes, CJK punctuation and emoji.
+fn isSymbol(c: Char): bool {
+  return c.code() is 0x80..=0xBF | 0xD7 | 0xF7 | 0x2000..=0x2BFF | 0x3000..=0x303F | 0xFE00..=0xFE0F | 0x1F000..=0x1FAFF
+}
+
+// What the compiler reports as a lookalike of an operator or of punctuation, or as a character that can't be seen.
+fn isLookalike(c: Char): bool {
+  return c.code() is 0x2212 | 0x2010..=0x2015 | 0xD7 | 0xF7 | 0x2215 | 0x2260 | 0x2264 | 0x2265 | 0x2192 | 0x21D2 | 0x2026
+    | 0xFF08 | 0xFF09 | 0xFF0C | 0xFF1A | 0xFF1B | 0xFF1D
+    | 0xA0 | 0x2000..=0x200F | 0x202A..=0x202F | 0x205F | 0x2060 | 0x2066..=0x2069 | 0x3000 | 0xFEFF | 0xAD
+}
+
+// A quote a word processor made, which the compiler pairs up on a line, as it does a string's.
+fn isCurlyQuote(c: Char): bool {
+  return c.code() is 0x201C..=0x201F | 0xAB | 0xBB | 0x2018..=0x201B
+}
+
+fn isWordPart(c: Char): bool {
+  return isWordStart(c) || c.isAsciiDigit()
+}
+
+fn isHexDigit(c: Char): bool {
+  return match c {
+    '0'..='9' | 'a'..='f' | 'A'..='F' | '_' => true
+    _ => false
+  }
+}
+
+// The length of the operator or punctuation starting with `c`, or 0 if there isn't one. The longest match wins.
+fn symbolWidth(c: Char, d: Char, e: Char): int {
+  if e == '=' {
+    if c == d && c is '<' | '>' | '.' { return 3 }
+  }
+  let two = match c {
+    '=' => d is '>' | '='
+    '!' | '/' | '^' | '>' | '%' => d == '='
+    '<' | '&' | '|' => d == '=' || d == c
+    '?' => d is '?' | '.'
+    '.' => d == '.'
+    '+' | '-' | '*' => d is '%' | '='
+    _ => false
+  }
+  if two { return 2 }
+  return if c is '(' | ')' | '{' | '}' | '[' | ']' | ',' | ':' | ';' | '.' | '=' | '<' | '>' | '+' | '-' | '*' | '/' | '%' | '!' | '?' | '|' | '&' | '^' | '~' | '@' { 1 } else { 0 }
+}
+
+fn isPunctuation(c: Char): bool {
+  return c is '(' | ')' | '{' | '}' | '[' | ']' | ',' | ':' | ';' | '.'
+}
+
+mutable type Scanner = {
+  line: string,
+  offset: int,
+  tokens: MutList<Token>,
+  frames: MutList<Frame>,
+  var at: int,
+  var done: int, // everything before this has a token, and what's been passed over since is usually plain: spaces, and most of SQL
+  var before: Before,
+  var sqlOpen: int, // where the `{` of a `.sql {` on this line is
+  var carriesOn: bool, // this line ended in the `\` of a string, which escapes the line break
+  var heredoc: string, // shell: what a here-document on the lines after this one ends with
+}
+
+fn scanLine(line: string, state: State, offset: int, tokens: MutList<Token>): State {
+  let s = Scanner { line, offset, tokens, frames: state.frames.toMut(), at: 0, done: 0, before: state.before, sqlOpen: -1, carriesOn: false, heredoc: "" }
+  while s.at < line.length {
+    match s.top() {
+      .Code { braces } => s.code(braces)
+      .InString => s.string(false)
+      .InTriple => s.string(true)
+      .InRawTriple => s.rawTriple()
+      .InComment { depth } => s.comment(depth)
+      .InSql => s.sql(true)
+      .InSqlFile => s.sql(false)
+      .InSqlQuote(quote) => s.sqlQuote(quote)
+      .InSqlComment { depth } => s.sqlComment(depth)
+      .InSqlDollar(tag) => s.sqlDollar(tag)
+      .MarkdownText => s.markdownText()
+      .InFence(marker) => s.markdownFence(marker)
+      .CCode => s.cCode()
+      .InCComment => s.cComment()
+      .ShellCode => s.shellCode()
+      .InShellSingle => s.shellSingle()
+      .InShellDouble => s.shellDouble()
+      .InHeredoc(tag) => s.shellHeredoc(tag)
+      .JsonCode => s.jsonCode()
+      .TomlCode => s.tomlCode()
+      .InTomlTriple(closer) => s.tomlTriple(closer)
+    }
+  }
+  s.emit(kindInside(s.top())) // a line that ends right after a `"""` or `/*` hasn't had a token for it yet
+  // A string that isn't closed by the end of its line ends there, unless it's the kind that goes on or the line break is escaped.
+  if s.top() is .InString && !s.carriesOn {
+    s.close()
+  }
+  if !s.heredoc.isEmpty() { s.frames.push(.InHeredoc(s.heredoc)) }
+  return State { frames: s.frames.freeze(), before: s.before }
+}
+
+fn Scanner.top(self): Frame {
+  return self.frames.last() ?? OUTERMOST
+}
+
+// What's being looked for is never in the middle of a character, or past the end of the line.
+fn Scanner.peek(self, ahead: int): Char {
+  return self.line.peek(self.at + ahead) ?? '\0'
+}
+
+fn Scanner.emit(self, kind: Kind) {
+  if self.at > self.done {
+    self.tokens.push(Token { kind, at: self.offset + self.done, length: self.at - self.done })
+    self.done = self.at
+  }
+}
+
+fn Scanner.open(self, frame: Frame) {
+  self.frames.push(frame)
+  self.before = .Other
+}
+
+fn Scanner.close(self) {
+  self.frames.pop()
+  self.before = .Other
+}
+
+fn Scanner.skipChar(self) {
+  self.at += self.peek(0).byteLength()
+}
+
+fn Scanner.code(self, braces: int) {
+  if self.at == self.sqlOpen {
+    self.emit(.Plain)
+    self.at += 1
+    self.emit(.Punctuation)
+    self.open(.InSql)
+    return
+  }
+  let c = self.peek(0)
+  match c {
+    ' ' | '\t' | '\r' | '\n' => self.at += 1
+    '0'..='9' => self.number(c)
+    '"' => self.openString()
+    '`' => self.openRawString()
+    '\'' => self.character()
+    _ => if isWordStart(c) { self.word() } else { self.symbol(c, braces) }
+  }
+}
+
+fn Scanner.symbol(self, c: Char, braces: int) {
+  self.emit(.Plain)
+  let d = self.peek(1)
+  if c == '/' && d == '/' {
+    self.at = self.line.length
+    self.emit(.Comment)
+    return
+  }
+  if c == '/' && d == '*' {
+    self.at += 2
+    self.frames.push(.InComment { depth: 1 }) // a comment doesn't count as what came before the next word
+    return
+  }
+  let width = symbolWidth(c, d, self.peek(2))
+  if width == 0 {
+    self.skipChar()
+    // `“hello”` is one mistake to the compiler, closed by the next curly quote on its line.
+    if isCurlyQuote(c) {
+      var end = self.at
+      while end < self.line.length && !isCurlyQuote(self.line.peek(end) ?? '\0') { end += (self.line.peek(end) ?? '\0').byteLength() }
+      if end < self.line.length {
+        self.at = end
+        self.skipChar()
+      }
+    }
+    self.emit(.Invalid) // the compiler skips these too, so what came before still counts
+    return
+  }
+  self.at += width
+  if c == '}' && braces == 0 {
+    self.emit(.Interpolation)
+    self.close()
+    return
+  }
+  if braces >= 0 && width == 1 {
+    if c == '{' { self.frames.set(self.frames.length - 1, .Code { braces: braces + 1 }) }
+    if c == '}' { self.frames.set(self.frames.length - 1, .Code { braces: braces - 1 }) }
+  }
+  self.emit(if width == 1 && isPunctuation(c) { .Punctuation } else { .Operator })
+  self.before = if width == 1 && c == '.' { .Dot } else if width == 2 && c == '?' && d == '.' { .SafeDot } else { .Other }
+}
+
+fn Scanner.number(self, c: Char) {
+  self.emit(.Plain)
+  if c == '0' && self.peek(1) == 'x' {
+    self.at += 2
+    while isHexDigit(self.peek(0)) { self.at += 1 }
+  } else {
+    self.skipDigits()
+    // The compiler reads `1..3` as a range and `pair.0.1` as two numbers, so a dot only continues a number when a digit follows and no dot came before.
+    if !(self.before is .Dot) && self.peek(0) == '.' && self.peek(1).isAsciiDigit() {
+      self.at += 1
+      self.skipDigits()
+    }
+    let e = self.peek(0)
+    if e is 'e' | 'E' {
+      let sign = if self.peek(1) is '+' | '-' { 1 } else { 0 }
+      if self.peek(1 + sign).isAsciiDigit() {
+        self.at += 1 + sign
+        self.skipDigits()
+      }
+    }
+  }
+  self.emit(.Number)
+  self.before = .Other
+}
+
+fn Scanner.skipDigits(self) {
+  while self.peek(0).isAsciiDigit() || self.peek(0) == '_' { self.at += 1 }
+}
+
+fn Scanner.character(self) {
+  self.emit(.Plain)
+  self.at += 1
+  while self.at < self.line.length {
+    let c = self.peek(0)
+    self.skipChar()
+    if c == '\\' && self.at < self.line.length {
+      self.skipChar()
+    } else if c == '\'' {
+      self.emit(.Character)
+      self.before = .Other
+      return
+    }
+  }
+  self.emit(.Invalid)
+  self.before = .Other
+}
+
+fn Scanner.word(self) {
+  self.emit(.Plain)
+  let from = self.at
+  while isWordPart(self.peek(0)) { self.skipChar() }
+  let word = self.line.slice(from, to: self.at)
+  let after = self.peek(self.pastSpaces(self.pastTypeArguments()))
+  let kind = self.wordKind(word, from, after)
+  self.emit(kind)
+  if word == "sql" && self.before is .Dot {
+    self.sqlOpen = self.sqlBlockOpen()
+  } else if word == "schema" && from == 0 {
+    self.sqlOpen = self.schemaBlockOpen()
+  }
+  self.before = if !(kind is .Keyword) { .Other } else if word is "fn" | "component" { .FnWord } else if word is "let" | "var" { .LetWord } else { .Other }
+}
+
+// How far ahead a call's type arguments end, as `<Path = BookPath>` in `.get<Path = BookPath>("/books/:id", ...)`, so the name before them
+// counts as a function's, as it does without them. It's 0 unless a `<` comes straight after the name and closes on this line before a `(`,
+// with nothing in it a type argument couldn't have: `a < b` is a comparison, and so is `a<b && c>(d)`.
+fn Scanner.pastTypeArguments(self): int {
+  if self.peek(0) != '<' { return 0 }
+  var depth = 0
+  var ahead = 0
+  while self.at + ahead < self.line.length {
+    let c = self.peek(ahead)
+    if c == '<' {
+      depth += 1
+    } else if c == '>' {
+      depth -= 1
+      if depth == 0 { return if self.peek(ahead + 1) == '(' { ahead + 1 } else { 0 } }
+    } else if !(isWordPart(c) || c is ' ' | ',' | '.' | '?' | '=' | ':' | '|') {
+      return 0
+    }
+    ahead += 1
+  }
+  return 0
+}
+
+// How far ahead the next non-space is, starting from `ahead`.
+fn Scanner.pastSpaces(self, from: int): int {
+  var ahead = from
+  while self.peek(ahead) is ' ' | '\t' { ahead += 1 }
+  return ahead
+}
+
+fn Scanner.wordKind(self, word: string, from: int, after: Char): Kind {
+  let upper = word.charAt(0).isAsciiUpper()
+  if self.before is .Dot | .SafeDot {
+    return if upper { .TypeName } else if after == '(' { .FunctionName } else { .Field }
+  }
+  if isKeyword(word) {
+    return if after == ':' { .Field } else { .Keyword }
+  }
+  if self.isContextualKeyword(word, from, after) {
+    return .Keyword
+  }
+  if self.before is .FnWord {
+    return if upper && after != '(' { .TypeName } else if after == '.' { .TypeName } else { .FunctionName }
+  }
+  if upper || isBuiltinType(word) {
+    return .TypeName
+  }
+  if after == '(' {
+    return .FunctionName
+  }
+  if after == ':' && !(self.before is .LetWord) {
+    return .Field
+  }
+  return .Plain
+}
+
+// Words that are keywords in only one place, so a program can still use them as variable names.
+fn Scanner.isContextualKeyword(self, word: string, from: int, after: Char): bool {
+  return match word {
+    "component" => isWordStart(after)
+    "alias" => (from == 0 || self.line.startsWith("pub alias ")) && isWordStart(after)
+    "link" | "test" => from == 0 && after == '"'
+    "schema" => from == 0 && (after is '{' | '"' || isWordStart(after))
+    "as" => self.line.startsWith("import ") && isWordStart(after)
+    "where" => from > 0 && isTypeLine(self.line)
+    // After a type's `=`, and before the name of what it's a view or a change of.
+    "view" | "changes" => from > 0 && isTypeLine(self.line) && isWordStart(after) && self.line.slice(0, to: from).trimEnd(ascii: true).endsWith("=")
+    "inline" => after == 'f' && self.line.slice(self.at + self.pastSpaces(0)).startsWith("for ")
+    // A `match type` arm's, which starts its line: `has toWire =>`, `record =>`.
+    "has" => isWordStart(after) && self.startsLine(from) && self.line.contains("=>")
+    "record" | "union" => after == '=' && self.startsLine(from) && self.line.slice(self.at + self.pastSpaces(0)).startsWith("=>")
+    _ => false
+  }
+}
+
+fn Scanner.startsLine(self, from: int): bool {
+  return self.line.slice(0, to: from).trim().isEmpty()
+}
+
+// `where` follows a type, which can have taken several lines to reach it.
+fn isTypeLine(line: string): bool {
+  return line.startsWith("}") || line.startsWith("type ") || line.startsWith("pub type ") || line.startsWith("opaque type ") || line.startsWith("pub opaque type ")
+}
+
+fn Scanner.openString(self) {
+  self.emit(.Plain)
+  if self.peek(1) == '"' && self.peek(2) == '"' {
+    self.at += 3
+    self.open(.InTriple)
+  } else {
+    self.at += 1
+    self.open(.InString)
+  }
+}
+
+fn Scanner.string(self, triple: bool) {
+  while self.at < self.line.length {
+    let c = self.peek(0)
+    if c == '\\' {
+      if self.at + 1 >= self.line.length {
+        self.at += 1
+        self.carriesOn = true
+      } else {
+        self.at += 1
+        self.skipChar()
+      }
+    } else if c == '$' && self.peek(1) == '{' {
+      self.emit(.Text)
+      self.at += 2
+      self.emit(.Interpolation)
+      self.open(.Code { braces: 0 })
+      return
+    } else if c == '"' && (!triple || (self.peek(1) == '"' && self.peek(2) == '"')) {
+      self.at += if triple { 3 } else { 1 }
+      self.emit(.Text)
+      self.close()
+      return
+    } else {
+      self.skipChar()
+    }
+  }
+  self.emit(.Text)
+}
+
+fn Scanner.openRawString(self) {
+  self.emit(.Plain)
+  if self.peek(1) == '`' && self.peek(2) == '`' {
+    self.at += 3
+    self.open(.InRawTriple)
+    return
+  }
+  // It goes no further than this line.
+  let from = self.at + 1
+  self.at = self.line.length
+  for at, c in self.line.chars(from: from) {
+    if c == '`' {
+      self.at = at + 1
+      break
+    }
+  }
+  self.emit(.Text)
+  self.before = .Other
+}
+
+fn Scanner.rawTriple(self) {
+  if let close = self.line.indexOf("```", from: self.at) {
+    self.at = close + 3
+    self.emit(.Text)
+    self.close()
+  } else {
+    self.at = self.line.length
+    self.emit(.Text)
+  }
+}
+
+// Goes as far as the line allows, and returns how many comments are still open.
+fn Scanner.skipComment(self, depth: int): int {
+  var open = depth
+  while self.at < self.line.length && open > 0 {
+    let c = self.peek(0)
+    let d = self.peek(1)
+    if c == '/' && d == '*' {
+      open += 1
+      self.at += 2
+    } else if c == '*' && d == '/' {
+      open -= 1
+      self.at += 2
+    } else {
+      self.skipChar()
+    }
+  }
+  return open
+}
+
+fn Scanner.comment(self, depth: int) {
+  let open = self.skipComment(depth)
+  self.emit(.Comment)
+  if open == 0 {
+    self.frames.pop()
+  } else {
+    self.frames.set(self.frames.length - 1, .InComment { depth: open })
+  }
+}

@@ -1,0 +1,35 @@
+// How long the highlighter takes on a file: `sloppy build --release -o perf tests/highlight/perf.slop`, then `perf FILE`. Not part of `test.sh`.
+
+import highlight { State, START, highlight, highlightLine }
+import std/time
+import std/fs
+
+fn now(): int { return time.Now.instant().epochNanos }
+
+fn main(args: List<string>) {
+  let text = fs.readText(args[0]).expect("a file")
+  let start = now()
+  let tokens = highlight(text)
+  let whole = now()
+  print("whole text: ${text.length} bytes, ${tokens.length} tokens, ${float(whole - start) / 1000000.0} ms")
+
+  let lines = text.split("\n")
+  let states = MutList.empty<State>()
+  var state = START
+  for line in lines {
+    state = highlightLine(line, state).state
+    states.push(state)
+  }
+  let byLine = now()
+  print("a line at a time, keeping each state: ${lines.length} lines, ${float(byLine - whole) / 1000000.0} ms")
+
+  // What typing does: one line again, then its state compared with what it was.
+  var stopped = 0
+  let rounds = 100000
+  for i in 0..rounds {
+    let at = i * 7 % lines.length
+    let result = highlightLine(lines[at], if at == 0 { START } else { states[at - 1] })
+    if result.state == states[at] { stopped += 1 }
+  }
+  print("one line again: ${float(now() - byLine) / float(rounds) / 1000.0} us on average, and ${stopped} of ${rounds} could stop there")
+}

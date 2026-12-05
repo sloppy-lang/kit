@@ -1,0 +1,25 @@
+// The look of a handle between panes.
+import std/gooey.*
+import behave { Split }
+
+let GRAB = 7.0 // how wide the handle is to the pointer, around the line it draws
+
+// A line between two panes, a point wide, that can be grabbed a few points either side of it: it lights while the pointer's on it or it's
+// dragged, and shows the focus colour when the keyboard's on it. `name` is what a test or a screen reader calls it. See `Split.handle` for
+// `across` and `sign`.
+pub component Splitter(split: Split, name: string, across: bool = true, sign: float = 1.0) {
+  let line = interact(key: "splitter line ${name}")
+  let box = laidOut(line)
+  Box(width: if across { .Fixed(1.0) } else { .Grow }, height: if across { .Grow } else { .Fixed(1.0) }, background: COLOR_EDGE) {
+    Absolute(x: if across { -(GRAB - 1.0) / 2.0 } else { 0.0 }, y: if across { 0.0 } else { -(GRAB - 1.0) / 2.0 }) {
+      let it = interact(key: "splitter ${name}", focusable: true)
+      it.describe(.Slider, name, value: "${int(split.size())}")
+      split.handle(it, across: across, sign: sign)
+      let ink = if it.focusVisible { COLOR_FOCUS } else if it.held || it.hovered { COLOR_MUTED } else { COLOR_CLEAR }
+      let long = if across { box.h } else { box.w }
+      Box(width: .Fixed(if across { GRAB } else { long.max(1.0) }), height: .Fixed(if across { long.max(1.0) } else { GRAB }), alignX: .Center, alignY: .Center) {
+        Box(width: if across { .Fixed(1.0) } else { .Grow }, height: if across { .Grow } else { .Fixed(1.0) }, background: ink) {}
+      }
+    }
+  }
+}

@@ -1,0 +1,35 @@
+// Text as the kit shows it.
+import std/gooey.*
+
+// A name as one line shows it: a line break as "⏎", a tab as a space, and any other control character as "�", so a name never spills onto
+// a second line or draws as an empty box. Only how it's shown changes, never the name. A name with nothing to replace is given back as it
+// is, allocating nothing.
+pub fn oneLine(text: string): string {
+  if text.chars().all(c => c.code() >= 0x20 && c.code() != 0x7F) { return text }
+  let cs = text.chars().toList()
+  var out: List<string> = []
+  for i in 0..cs.length {
+    let c = cs[i]
+    let code = c.code()
+    if c == '\r' && i + 1 < cs.length && cs[i + 1] == '\n' { continue } // a Windows line break is one break
+    out = out.add(if c == '\n' || c == '\r' { "⏎" } else if c == '\t' { " " } else if code < 0x20 || code == 0x7F { "�" } else { "${c}" })
+  }
+  return out.join("")
+}
+
+// How wide a window is, for what to show and how: below `NARROW_BELOW` a side panel becomes a rail or goes over what's beside it, and from
+// `WIDE_FROM` there's room for a second one.
+pub type SizeClass =
+  | Narrow
+  | Medium
+  | Wide
+
+pub let NARROW_BELOW = 760.0
+pub let WIDE_FROM = 1100.0
+
+pub fn sizeClass(width: float): SizeClass {
+  return if width < NARROW_BELOW { .Narrow } else if width < WIDE_FROM { .Medium } else { .Wide }
+}
+
+// The size class of the window being drawn.
+pub fn windowClass(): SizeClass { return sizeClass(float(surfaceWidth())) }

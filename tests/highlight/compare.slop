@@ -1,0 +1,157 @@
+// Holds the highlighter to the compiler's lexer, on what `dump_tokens` printed: `compare DUMP KNOWN`.
+//
+// Every piece the lexer sees has to line up with tokens of a matching class, and what it skips has to be spaces, comments or invalid characters.
+// A file that disagrees has to be in KNOWN, as `path<tab>why`. A listed file that now agrees fails too, so the list can't go stale.
+
+import highlight { Kind, highlight }
+import std/collections { MutMap }
+import std/fs
+
+// How a difference reads. `path` and `at` are enough to find it.
+type Finding = { at: int, what: string }
+
+fn main(args: List<string>) {
+  let dump = fs.readText(args[0]).expect("a dump from dump_tokens")
+  let known = MutMap.empty<string, string>()
+  for line in fs.readText(args[1]).expect("a list of known differences").lines() {
+    if let (path, why) = line.splitOnce("\t") {
+      known.put(path, why)
+    }
+  }
+
+  var files = 0
+  var pieces = 0
+  var unreadable = 0
+  var differing = 0
+  var failed = false
+  for (path, lines) in splitByFile(dump) {
+    let text = fs.readText(path) else {
+      unreadable += 1 // `tests/err` has invalid UTF-8 on purpose, and a `string` can't hold that
+      continue
+    }
+    files += 1
+    pieces += lines.length
+    let findings = compare(text, lines)
+    let why = known.remove(path)
+    if let first = findings.first() {
+      let place = "${path}:${lineOf(text, first.at)}: ${first.what}"
+      if let reason = why {
+        differing += 1
+        print("known  ${place} (${reason})")
+      } else {
+        failed = true
+        print("FAILED ${place}")
+      }
+    } else if why is Some {
+      failed = true
+      print("FAILED ${path} is listed as different, and agrees now")
+    }
+  }
+  for path in known.keys() {
+    failed = true
+    print("FAILED ${path} is listed as different, and there's no such file")
+  }
+  print("${files} files, ${pieces} pieces, ${differing} known differences, ${unreadable} not text")
+  if failed { exit(1) }
+}
+
+fn splitByFile(dump: string): List<(string, List<string>)> {
+  let files = MutList.empty<(string, List<string>)>()
+  var path = ""
+  var current = MutList.empty<string>()
+  for line in dump.lines() {
+    if let rest = line.stripPrefix("F ") {
+      if !path.isEmpty() { files.push((path, current.freeze())) }
+      path = rest
+      current = MutList.empty<string>()
+    } else {
+      current.push(line)
+    }
+  }
+  if !path.isEmpty() { files.push((path, current.freeze())) }
+  return files.freeze()
+}
+
+fn lineOf(text: string, at: int): int {
+  var line = 1
+  for offset, c in text.chars() {
+    if offset >= at { break }
+    if c == '\n' { line += 1 }
+  }
+  return line
+}
+
+fn compare(text: string, pieces: List<string>): List<Finding> {
+  let tokens = highlight(text)
+  let found = MutList.empty<Finding>()
+  var t = 0
+
+  // What the lexer skipped, up to `to`.
+  let skipped = (to: int) => {
+    while t < tokens.length && tokens[t].at < to {
+      let token = tokens[t]
+      let piece = text.slice(token.at, to: token.at + token.length)
+      let fine = match token.kind {
+        .Comment => true
+        .Plain => piece.trim().isEmpty()
+        .Invalid => piece.chars().count() == 1 // one character, as `#` or a lookalike
+        _ => false
+      }
+      if !fine { found.push(Finding { at: token.at, what: "the lexer skips this, and the highlighter has ${token.kind} `${piece}`" }) }
+      t += 1
+    }
+    if t < tokens.length && tokens[t].at != to { found.push(Finding { at: to, what: "the lexer has something start here, and no token does" }) }
+  }
+
+  for line in pieces {
+    let fields = line.split(" ")
+    let class = fields[0]
+    let from = fields[1].toInt().expect("a number")
+    let to = fields[2].toInt().expect("a number")
+    skipped(from)
+    if class is "S" | "Q" {
+      // Text and SQL go on over lines, and SQL has colours of its own in it, so these have to line up at both ends with nothing else inside.
+      while t < tokens.length && tokens[t].at < to {
+        let token = tokens[t]
+        let fine = if class == "S" { token.kind is .Text } else { !(token.kind is .Interpolation | .Invalid) }
+        if !fine { found.push(Finding { at: token.at, what: "the lexer has ${class} here, and the highlighter has ${token.kind}" }) }
+        t += 1
+      }
+      if t < tokens.length && tokens[t].at != to { found.push(Finding { at: to, what: "the lexer's ${class} ends here, and no token does" }) }
+    } else {
+      if t >= tokens.length {
+        found.push(Finding { at: from, what: "the highlighter ran out of tokens" })
+      } else {
+        let token = tokens[t]
+        let word = text.slice(from, to: to)
+        if token.at != from || token.at + token.length != to {
+          found.push(Finding { at: from, what: "the lexer has `${word}`, and the highlighter's token is ${token.at}..${token.at + token.length}" })
+        } else if !agrees(class, token.kind, word) {
+          found.push(Finding { at: from, what: "the lexer says ${class} for `${word}`, and the highlighter says ${token.kind}" })
+        }
+        t += 1
+      }
+    }
+  }
+  skipped(text.length)
+  return found.freeze()
+}
+
+fn agrees(class: string, kind: Kind, word: string): bool {
+  return match class {
+    "K" => kind is .Keyword | .Field | .FunctionName // `event.type` and `E { type: 1 }` are fields, and `event.match()` a method
+    "I" => match kind {
+      .TypeName | .FunctionName | .Field | .Plain => true
+      .Keyword => word is "component" | "alias" | "link" | "test" | "schema" | "as" | "where" | "inline" | "has" | "record" | "union" | "view" | "changes" // only keywords to the parser, and only in one place
+      _ => false
+    }
+    "N" => kind is .Number
+    "C" => kind is .Character
+    "E" => kind is .Invalid
+    "O" => kind is .Operator
+    "P" => kind is .Punctuation
+    "D" => kind is .Interpolation
+    "B" => kind is .Punctuation
+    _ => false
+  }
+}

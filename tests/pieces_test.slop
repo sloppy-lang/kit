@@ -1,0 +1,44 @@
+// The kit's pieces that are worked out rather than drawn.
+import theme
+
+test "one line: control characters become visible, and a plain name is left as it is" {
+  assert theme.oneLine("notes.txt") == "notes.txt"
+  assert theme.oneLine("two\nlines") == "two⏎lines"
+  assert theme.oneLine("crlf\r\nend") == "crlf⏎end"
+  assert theme.oneLine("a\tb") == "a b"
+  assert theme.oneLine("bell\u{7}") == "bell�"
+}
+
+test "size classes" {
+  assert theme.sizeClass(640.0) is .Narrow
+  assert theme.sizeClass(760.0) is .Medium
+  assert theme.sizeClass(1440.0) is .Wide
+}
+
+fn cols(): List<theme.Column> {
+  return [
+    theme.Column { key: "name", least: 160.0, most: 520.0, grow: 1.0, keep: 9 },
+    theme.Column { key: "date", least: 140.0, keep: 2 },
+    theme.Column { key: "size", least: 80.0, keep: 3 },
+    theme.Column { key: "kind", least: 100.0, keep: 1 },
+  ]
+}
+
+test "columns: all fit, and the name takes what's over up to its most" {
+  let p = theme.placeColumns(cols(), width: 600.0, gap: 8.0)
+  assert p.map(c => c.key) == ["name", "date", "size", "kind"]
+  assert theme.columnOf(p, "name")?.width == Some(256.0)
+  let last = p.last() ?? theme.Placed { key: "", x: 0.0, width: 0.0 }
+  assert last.x + last.width == 600.0
+}
+
+test "columns: the least wanted go first, and what's past the name's most is left at the end" {
+  let narrow = theme.placeColumns(cols(), width: 400.0, gap: 8.0)
+  assert narrow.map(c => c.key) == ["name", "date", "size"] // kind, keep 1, went
+  let tight = theme.placeColumns(cols(), width: 250.0, gap: 8.0)
+  assert tight.map(c => c.key) == ["name", "size"] // then date, keep 2
+  let one = theme.placeColumns(cols(), width: 100.0, gap: 8.0)
+  assert one.map(c => c.key) == ["name"]
+  let wide = theme.placeColumns(cols(), width: 2000.0, gap: 8.0)
+  assert theme.columnOf(wide, "name")?.width == Some(520.0)
+}

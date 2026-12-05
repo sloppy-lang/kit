@@ -1,0 +1,61 @@
+// Columns that share a width, as a table's header and its rows both need, worked out once so the two always agree.
+
+// A column: the least it can be and still be read, the most it's worth (0 for no most), its share of what's left over, and how much it's
+// wanted when there isn't room for every column: the one with the lowest `keep` goes first. A list's name column usually has the only
+// `grow`, and the highest `keep`.
+pub type Column = { key: string, least: float, most: float = 0.0, grow: float = 0.0, keep: int = 0 }
+
+// Where a column that's shown goes: its left edge from the table's, and its width.
+pub type Placed = { key: string, x: float, width: float }
+
+// The columns that fit in `width`, in their order, with `gap` between them. Columns go, lowest `keep` first, until what's left fits at its
+// least, though the last one left always stays. Then each is its least, and what's over is shared by `grow` up to each one's most; what no
+// column can take is left at the end, rather than stretching a column past what it's worth.
+pub fn placeColumns(columns: List<Column>, width: float, gap: float = 0.0): List<Placed> {
+  var shown = columns
+  while shown.length > 1 && need(shown, gap) > width {
+    var drop = 0
+    for i in 1..shown.length {
+      if shown[i].keep <= shown[drop].keep { drop = i } // the last of the least wanted, as later columns matter less
+    }
+    shown = shown.take(drop).concat(shown.drop(drop + 1))
+  }
+  var widths = shown.map(c => c.least)
+  var spare = width - need(shown, gap)
+  // Shares go out in rounds, as a column that reaches its most gives the rest of its share back.
+  while spare > 0.5 {
+    var weight = 0.0
+    for i in 0..shown.length {
+      if open(shown[i], widths[i]) { weight = weight + shown[i].grow }
+    }
+    if weight <= 0.0 { break }
+    var given = 0.0
+    var next: List<float> = []
+    for i in 0..shown.length {
+      let c = shown[i]
+      var more = if open(c, widths[i]) { spare * c.grow / weight } else { 0.0 }
+      if c.most > 0.0 { more = more.min(c.most - widths[i]) }
+      next = next.add(widths[i] + more)
+      given = given + more
+    }
+    widths = next
+    spare = spare - given
+    if given <= 0.0 { break }
+  }
+  var placed: List<Placed> = []
+  var x = 0.0
+  for i in 0..shown.length {
+    placed = placed.add(Placed { key: shown[i].key, x: x.round(), width: (x + widths[i]).round() - x.round() })
+    x = x + widths[i] + gap
+  }
+  return placed
+}
+
+fn need(columns: List<Column>, gap: float): float {
+  return columns.map(c => c.least).sum() + gap * float((columns.length - 1).max(0))
+}
+
+fn open(c: Column, now: float): bool { return c.grow > 0.0 && (c.most <= 0.0 || now < c.most) }
+
+// The placed column called `key`, if it's shown.
+pub fn columnOf(placed: List<Placed>, key: string): Placed? { return placed.find(p => p.key == key) }

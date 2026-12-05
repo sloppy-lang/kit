@@ -1,0 +1,462 @@
+// `sloppy test highlight`. What's compared with the compiler's own lexer is in `../tests`.
+
+// Everything that isn't spaces, as `Kind:text`. Spaces are plain and would only get in the way.
+fn shown(text: string): string {
+  let parts = MutList.empty()
+  for token in highlight(text) {
+    let piece = text.slice(token.at, to: token.at + token.length)
+    if !(token.kind is .Plain) {
+      parts.push("${token.kind}:${piece}")
+    } else if !piece.trim().isEmpty() {
+      parts.push("Plain:${piece.trim()}")
+    }
+  }
+  return parts.freeze().join(" ")
+}
+
+fn assertCovered(text: string) {
+  var next = 0
+  for token in highlight(text) {
+    assert token.at == next
+    assert token.length > 0
+    next += token.length
+  }
+  assert next == text.length
+}
+
+test "every kind" {
+  assert shown("let") == "Keyword:let"
+  assert shown("Widget") == "TypeName:Widget"
+  assert shown("int") == "TypeName:int"
+  assert shown("run()") == "FunctionName:run Punctuation:( Punctuation:)"
+  assert shown("a.b") == "Plain:a Punctuation:. Field:b"
+  assert shown("name") == "Plain:name"
+  assert shown("\"hi\"") == "Text:\"hi\""
+  assert shown(`"a${b}c"`) == `Text:"a Interpolation:${ Plain:b Interpolation:} Text:c"`
+  assert shown("1_000") == "Number:1_000"
+  assert shown("'a'") == "Character:'a'"
+  assert shown("// note") == "Comment:// note"
+  assert shown("/* note */") == "Comment:/* note */"
+  assert shown("a + b") == "Plain:a Operator:+ Plain:b"
+  assert shown("( ) { } [ ] , : ; .") == "Punctuation:( Punctuation:) Punctuation:{ Punctuation:} Punctuation:[ Punctuation:] Punctuation:, Punctuation:: Punctuation:; Punctuation:."
+  assert shown("#") == "Invalid:#"
+  assert shown("'a") == "Invalid:'a"
+}
+
+test "names are letters of any script, and what only looks like syntax is invalid" {
+  assert shown("größe 名前") == "Plain:größe Plain:名前"
+  assert shown("a − b") == "Plain:a Invalid:− Plain:b"
+  assert shown("print(“hi there”)") == "FunctionName:print Punctuation:( Invalid:“hi there” Punctuation:)"
+  assert shown("a b") == "Plain:a Invalid:  Plain:b"
+}
+
+test "every operator is one token" {
+  for op in ["<<=", ">>=", "..=", "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "..", "+%", "-%", "*%", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", "=", "<", ">", "+", "-", "*", "/", "%", "!", "?", "|", "&", "^", "~"] {
+    assert shown(op) == "Operator:${op}"
+  }
+  assert shown(">>") == "Operator:> Operator:>" // because `List<List<int>>` is two
+  assert shown("+%=") == "Operator:+% Operator:=" // there's no assigning form of wrapping
+  assert shown("...") == "Operator:.. Punctuation:."
+}
+
+test "numbers" {
+  assert shown("0xFF_a") == "Number:0xFF_a"
+  assert shown("1.5") == "Number:1.5"
+  assert shown("1e21 1.5e-7 2E+3") == "Number:1e21 Number:1.5e-7 Number:2E+3"
+  assert shown("1e") == "Number:1 Plain:e"
+  assert shown("1..3") == "Number:1 Operator:.. Number:3"
+  assert shown("1.second") == "Number:1 Punctuation:. Field:second"
+  assert shown("pair.0.1") == "Plain:pair Punctuation:. Number:0 Punctuation:. Number:1"
+  assert shown("a?.0.1") == "Plain:a Operator:?. Number:0.1"
+  assert shown("0X1") == "Number:0 TypeName:X1"
+  assert shown("a.+1.5") == "Plain:a Punctuation:. Operator:+ Number:1.5" // only what's right after a dot counts
+}
+
+test "raw strings" {
+  assert shown(`"a"`) == `Text:"a"`
+  assert shown("`a\${b}\"c\\n` x") == "Text:`a\${b}\"c\\n` Plain:x"
+  assert shown("``") == "Text:``"
+  assert shown("`é` 1") == "Text:`é` Number:1"
+  assert shown("`a") == "Text:`a"
+  assert shown("`a\nb") == "Text:`a Plain:b" // it ends with its line
+  assert shown("a.`b`.c") == "Plain:a Punctuation:. Text:`b` Punctuation:. Field:c" // what comes after it isn't after the dot
+  assert shown("```\na\${b}\n` ``\n```") == "Text:``` Text:\n Text:a\${b} Text:\n Text:` `` Text:\n Text:```"
+  assert shown("``` ``` 1") == "Text:``` ``` Number:1"
+  assert shown("a.`b` c") == "Plain:a Punctuation:. Text:`b` Plain:c"
+  assert shown("\"\${`}`}\"") == "Text:\" Interpolation:\${ Text:`}` Interpolation:} Text:\""
+  assert shown("\"\${```\n}\n```}x\"") == "Text:\" Interpolation:\${ Text:``` Text:\n Text:} Text:\n Text:``` Interpolation:} Text:x\""
+}
+
+test "escapes stay in their string" {
+  assert shown(`"\u{1F600}"`) == `Text:"\u{1F600}"`
+  assert shown(`"\x41\e" 1`) == `Text:"\x41\e" Number:1`
+  assert shown(`'\u{1F600}' 1`) == `Character:'\u{1F600}' Number:1`
+  assert shown(`"\${a}"`) == `Text:"\${a}"`
+}
+
+test "a backslash at the end of a line" {
+  assert shown("'\\\nx") == "Invalid:'\\ Plain:x"
+  assert shown("'a\\\n'") == "Invalid:'a\\ Invalid:'"
+}
+
+test "words" {
+  assert shown("fn run(x: int)") == "Keyword:fn FunctionName:run Punctuation:( Field:x Punctuation:: TypeName:int Punctuation:)"
+  assert shown("fn Memory.size(self)") == "Keyword:fn TypeName:Memory Punctuation:. FunctionName:size Punctuation:( Plain:self Punctuation:)"
+  assert shown("fn string.after(self)") == "Keyword:fn TypeName:string Punctuation:. FunctionName:after Punctuation:( Plain:self Punctuation:)"
+  assert shown("component Panel(x)") == "Keyword:component FunctionName:Panel Punctuation:( Plain:x Punctuation:)"
+  assert shown("let x: int") == "Keyword:let Plain:x Punctuation:: TypeName:int"
+  assert shown("a.run()") == "Plain:a Punctuation:. FunctionName:run Punctuation:( Punctuation:)"
+  // A call with type arguments first is still a call, and a comparison isn't one.
+  assert shown("a.get<Path = P>(x)") == "Plain:a Punctuation:. FunctionName:get Operator:< TypeName:Path Operator:= TypeName:P Operator:> Punctuation:( Plain:x Punctuation:)"
+  assert shown("decode<List<int>>(x)") == "FunctionName:decode Operator:< TypeName:List Operator:< TypeName:int Operator:> Operator:> Punctuation:( Plain:x Punctuation:)"
+  assert shown("a.size < b") == "Plain:a Punctuation:. Field:size Operator:< Plain:b"
+  assert shown("type Card = view User { id }") == "Keyword:type TypeName:Card Operator:= Keyword:view TypeName:User Punctuation:{ Plain:id Punctuation:}"
+  assert shown("let view = changes") == "Keyword:let Plain:view Operator:= Plain:changes"
+  assert shown("a.Kind") == "Plain:a Punctuation:. TypeName:Kind"
+  assert shown("a?.b") == "Plain:a Operator:?. Field:b"
+  assert shown("a\n  .b") == "Plain:a Punctuation:. Field:b"
+  assert shown("a.\n  b") == "Plain:a Punctuation:. Field:b"
+  assert shown("fn /* why */ run") == "Keyword:fn Comment:/* why */ FunctionName:run"
+  assert shown("Rec { x: 1 }") == "TypeName:Rec Punctuation:{ Field:x Punctuation:: Number:1 Punctuation:}"
+  assert shown("naïve") == "Plain:naïve"
+  assert shown("a.(b") == "Plain:a Punctuation:. Punctuation:( Plain:b"
+  assert shown("a\r\nb") == "Plain:a Plain:b"
+}
+
+test "a keyword can be a field" {
+  assert shown("event.type") == "Plain:event Punctuation:. Field:type"
+  assert shown("event.match()") == "Plain:event Punctuation:. FunctionName:match Punctuation:( Punctuation:)"
+  assert shown("E { type: 1 }") == "TypeName:E Punctuation:{ Field:type Punctuation:: Number:1 Punctuation:}"
+}
+
+test "every keyword in the table" {
+  for word in ["fn", "type", "mutable", "opaque", "interface", "pub", "import", "let", "var", "if", "else", "match", "for", "in", "while", "return", "break", "continue", "defer", "try", "with", "is", "assert", "extern", "true", "false"] {
+    assert shown(word) == "Keyword:${word}"
+  }
+}
+
+test "words that only sometimes mean something" {
+  assert shown("component = 1") == "Plain:component Operator:= Number:1"
+  assert shown("component Bar") == "Keyword:component TypeName:Bar"
+  assert shown("inline for f in x") == "Keyword:inline Keyword:for Plain:f Keyword:in Plain:x"
+  assert shown("inline = 1") == "Plain:inline Operator:= Number:1"
+  assert shown("match type T") == "Keyword:match Keyword:type TypeName:T"
+  assert shown("  has toWire => 1") == "Keyword:has Plain:toWire Operator:=> Number:1"
+  assert shown("  record => 1") == "Keyword:record Operator:=> Number:1"
+  assert shown("  union => 1") == "Keyword:union Operator:=> Number:1"
+  assert shown("set.has(x)") == "Plain:set Punctuation:. FunctionName:has Punctuation:( Plain:x Punctuation:)"
+  assert shown("let record = 1") == "Keyword:let Plain:record Operator:= Number:1"
+  assert shown("test \"it\"") == "Keyword:test Text:\"it\""
+  assert shown(" test \"it\"") == "Plain:test Text:\"it\""
+  assert shown("link \"x.c\"") == "Keyword:link Text:\"x.c\""
+  assert shown("link = 1") == "Plain:link Operator:= Number:1"
+  assert shown("import a as b") == "Keyword:import Plain:a Keyword:as Plain:b"
+  assert shown("alias Owner = UserId") == "Keyword:alias TypeName:Owner Operator:= TypeName:UserId"
+  assert shown("pub alias Owner = UserId").startsWith("Keyword:pub Keyword:alias")
+  assert shown("let alias = 1") == "Keyword:let Plain:alias Operator:= Number:1"
+  assert shown("alias.make()") == "Plain:alias Punctuation:. FunctionName:make Punctuation:( Punctuation:)"
+  assert shown("type Q(int) where self.0 > 0").contains("Keyword:where")
+  assert shown("pub opaque type D = { a: int } where").contains("Keyword:where")
+  assert shown("} where self.a > 0").contains("Keyword:where")
+  assert !shown("let where = 1").contains("Keyword:where")
+  assert !shown("where(1)").contains("Keyword:where")
+  assert shown("let as = 1") == "Keyword:let Plain:as Operator:= Number:1"
+}
+
+test "strings" {
+  assert shown("\"a\\\"b\"") == "Text:\"a\\\"b\""
+  assert shown("\"\\é\" x") == "Text:\"\\é\" Plain:x"
+  assert shown("\"never closed\nx") == "Text:\"never closed Plain:x"
+  assert shown("\"goes \\\non\" x") == "Text:\"goes \\ Text:\n Text:on\" Plain:x"
+  assert shown("\"\"\"a\nb\"\"\" x") == "Text:\"\"\"a Text:\n Text:b\"\"\" Plain:x"
+  assert shown("\"\"\"a\"b\"\"\"") == "Text:\"\"\"a\"b\"\"\""
+  assert shown("\"\"\"\"") == "Text:\"\"\"\""
+}
+
+test "interpolation nests" {
+  assert shown(`"${a.b}"`) == `Text:" Interpolation:${ Plain:a Punctuation:. Field:b Interpolation:} Text:"`
+  assert shown(`"${"${1}"}"`) == `Text:" Interpolation:${ Text:" Interpolation:${ Number:1 Interpolation:} Text:" Interpolation:} Text:"`
+  assert shown(`"${R { n: 1 }}!"`) == `Text:" Interpolation:${ TypeName:R Punctuation:{ Field:n Punctuation:: Number:1 Punctuation:} Interpolation:} Text:!"`
+  assert shown("\"\${a\n + 1}\" x") == `Text:" Interpolation:${ Plain:a Operator:+ Number:1 Interpolation:} Text:" Plain:x`
+  assert shown(`"""${1}"""`) == `Text:""" Interpolation:${ Number:1 Interpolation:} Text:"""`
+}
+
+// A `}` in a string, a character or a comment closes nothing.
+test "a brace in a string or character in an interpolation doesn't close it" {
+  assert shown(`"${a ?? "}"}x"`) == `Text:" Interpolation:${ Plain:a Operator:?? Text:"}" Interpolation:} Text:x"`
+  assert shown(`"${c == '}'}x"`) == `Text:" Interpolation:${ Plain:c Operator:== Character:'}' Interpolation:} Text:x"`
+  assert shown(`"${a /* } */}x"`) == `Text:" Interpolation:${ Plain:a Comment:/* } */ Interpolation:} Text:x"`
+}
+
+test "characters" {
+  assert shown("'\\n'") == "Character:'\\n'"
+  assert shown("'\\''") == "Character:'\\''"
+  assert shown("'é'") == "Character:'é'"
+  assert shown("''") == "Character:''"
+  assert shown("'\\") == "Invalid:'\\"
+  assert shown("'a\nb") == "Invalid:'a Plain:b"
+}
+
+test "what opens at the very end of a line" {
+  assert shown("\"\"\"\n\"\"\"") == "Text:\"\"\" Text:\n Text:\"\"\""
+  assert shown("/*\n*/") == "Comment:/* Comment:\n Comment:*/"
+  assert shown("\"") == "Text:\""
+}
+
+test "comments" {
+  assert shown("/* a /* b */ c */ x") == "Comment:/* a /* b */ c */ Plain:x"
+  assert shown("/* a\nb */ x") == "Comment:/* a Comment:\n Comment:b */ Plain:x"
+  assert shown("/* é*/") == "Comment:/* é*/"
+  assert shown("a / b") == "Plain:a Operator:/ Plain:b"
+  assert shown("// é\nx") == "Comment:// é Plain:x"
+}
+
+test "SQL in a block has its own colours, and `${...}` is Sloppy" {
+  assert shown("db.sql { SELECT a from t }") == "Plain:db Punctuation:. Field:sql Punctuation:{ Keyword:SELECT Plain:a Keyword:from Plain:t Punctuation:}"
+  // Braces after `.sql` that don't start as SQL does are a block, as a field can be called `sql`.
+  assert shown("if o.sql { print(1) }") == "Keyword:if Plain:o Punctuation:. Field:sql Punctuation:{ FunctionName:print Punctuation:( Number:1 Punctuation:) Punctuation:}"
+  assert shown("db.sql<User> { select }") == "Plain:db Punctuation:. Field:sql Operator:< TypeName:User Operator:> Punctuation:{ Keyword:select Punctuation:}"
+  assert shown(`db.sql { select ${a.b} }`) == `Plain:db Punctuation:. Field:sql Punctuation:{ Keyword:select Interpolation:${ Plain:a Punctuation:. Field:b Interpolation:} Punctuation:}`
+  assert shown("db.sql { select 'select }' \"}\" -- }\n x /* select } */ \$t\$ } select \$t\$ \$1 é }") == "Plain:db Punctuation:. Field:sql Punctuation:{ Keyword:select Text:'select }' Field:\"}\" Comment:-- } Plain:x Comment:/* select } */ Text:\$t\$ } select \$t\$ Number:\$1 Plain:é Punctuation:}"
+  assert shown("db.sql { select 'it''s }' } x") == "Plain:db Punctuation:. Field:sql Punctuation:{ Keyword:select Text:'it' Text:'s }' Punctuation:} Plain:x"
+  assert shown("x.sql<a,b> { select }") == "Plain:x Punctuation:. Field:sql Operator:< Plain:a Punctuation:, Plain:b Operator:> Punctuation:{ Plain:select Punctuation:}"
+  assert shown(`x.sql { $1$ } y`) == `Plain:x Punctuation:. Field:sql Punctuation:{ Number:$1 Operator:$ Punctuation:} Plain:y`
+  assert shown(`x.sql { $select$ a $select$ }`) == `Plain:x Punctuation:. Field:sql Punctuation:{ Text:$select$ a $select$ Punctuation:}`
+  assert lines("x.sql { \$t\$ }\n } \$t\$ }") == ["Plain:x Punctuation:. Field:sql Punctuation:{ Text:\$t\$ }", "Text: } \$t\$ Punctuation:}"]
+  assert lines("x.sql { /* /*\n */ select\n */ }") == ["Plain:x Punctuation:. Field:sql Punctuation:{ Comment:/* /*", "Comment: */ select", "Comment: */ Punctuation:}"]
+  assert shown("schema { create table t }") == "Keyword:schema Punctuation:{ Keyword:create Keyword:table Plain:t Punctuation:}"
+  assert shown("schema sqlite { create }") == "Keyword:schema Plain:sqlite Punctuation:{ Keyword:create Punctuation:}"
+  assert shown("schema Cache sqlite { create }") == "Keyword:schema TypeName:Cache Plain:sqlite Punctuation:{ Keyword:create Punctuation:}"
+  assert shown("db.sql\n{ select }") == "Plain:db Punctuation:. Field:sql Punctuation:{ Plain:select Punctuation:}" // the lexer wants its `{` on the same line
+  assert shown(" schema { select }") == "Plain:schema Punctuation:{ Plain:select Punctuation:}"
+  assert shown("sql { select }") == "Plain:sql Punctuation:{ Plain:select Punctuation:}"
+  assert shown("a?.sql { select }") == "Plain:a Operator:?. Field:sql Punctuation:{ Plain:select Punctuation:}"
+}
+
+// The way real ones are written: `compiler/tests/run/sqlite_where.slop`, and `sql/shop.slop` for dollar quotes and enums.
+test "a schema's strings, comments and types are coloured, over as many lines as they take" {
+  let text = """
+    schema sqlite {
+      create table items (
+        id integer primary key,
+        qty integer not null check (qty >= 0),
+        note text default 'a } in a string, and it''s fine',
+        -- a } in a comment
+        body text default 'two
+          lines }'
+      );
+      /* and a } here
+         over two lines */
+    }
+
+    fn after() {}
+    """
+  assert lines(text) == [
+    "Keyword:schema Plain:sqlite Punctuation:{",
+    "Keyword:create Keyword:table Plain:items Punctuation:(",
+    "Plain:id TypeName:integer Keyword:primary Keyword:key Punctuation:,",
+    "Plain:qty TypeName:integer Keyword:not Keyword:null Keyword:check Punctuation:( Plain:qty Operator:> Operator:= Number:0 Punctuation:) Punctuation:,",
+    "Plain:note TypeName:text Keyword:default Text:'a } in a string, and it' Text:'s fine' Punctuation:,",
+    "Comment:-- a } in a comment",
+    "Plain:body TypeName:text Keyword:default Text:'two",
+    "Text:      lines }'",
+    "Punctuation:) Punctuation:;",
+    "Comment:/* and a } here",
+    "Comment:     over two lines */",
+    "Punctuation:}",
+    "",
+    "Keyword:fn FunctionName:after Punctuation:( Punctuation:) Punctuation:{ Punctuation:}",
+  ]
+}
+
+test "a query's dollar quotes and `${...}`, with Sloppy in it" {
+  let text = ```
+    let rows = db.sql<Row> {
+      select count(*) as n, 'x}' as "Label" from t
+      where a = ${user.id + 1} and b in (${xs.map(x => x.id)})
+        and c = $tag$ } ${not this} $tag$
+        and d = ${"a string, with } in it"}
+    }
+    let next = 1
+    ```
+  assert lines(text) == [
+    "Keyword:let Plain:rows Operator:= Plain:db Punctuation:. Field:sql Operator:< TypeName:Row Operator:> Punctuation:{",
+    "Keyword:select FunctionName:count Punctuation:( Operator:* Punctuation:) Keyword:as Plain:n Punctuation:, Text:'x}' Keyword:as Field:\"Label\" Keyword:from Plain:t",
+    "Keyword:where Plain:a Operator:= Interpolation:\${ Plain:user Punctuation:. Field:id Operator:+ Number:1 Interpolation:} Keyword:and Plain:b Keyword:in Punctuation:( Interpolation:\${ Plain:xs Punctuation:. FunctionName:map Punctuation:( Plain:x Operator:=> Plain:x Punctuation:. Field:id Punctuation:) Interpolation:} Punctuation:)",
+    "Keyword:and Plain:c Operator:= Text:\$tag\$ } \${not this} \$tag\$",
+    "Keyword:and Plain:d Operator:= Interpolation:\${ Text:\"a string, with } in it\" Interpolation:}",
+    "Punctuation:}",
+    "Keyword:let Plain:next Operator:= Number:1",
+  ]
+}
+
+test "a file of SQL has no blocks to end" {
+  assert shownIn("x.sql", "select } from t -- note") == "Keyword:select Punctuation:} Keyword:from Plain:t Comment:-- note"
+  assert shownIn("x.sql", "select \${a} = \$1") == "Keyword:select Operator:\$ Punctuation:{ Plain:a Punctuation:} Operator:= Number:\$1"
+  assert shownIn("x.sql", "create type mood as enum ('sad', 'ok');") == "Keyword:create Keyword:type Plain:mood Keyword:as Keyword:enum Punctuation:( Text:'sad' Punctuation:, Text:'ok' Punctuation:) Punctuation:;"
+  assert linesIn("x.sql", "select 'a\nb'\n/* c\nd */ 1\n\$\$ e\nf \$\$ 2") == ["Keyword:select Text:'a", "Text:b'", "Comment:/* c", "Comment:d */ Number:1", "Text:\$\$ e", "Text:f \$\$ Number:2"]
+}
+
+test "Markdown" {
+  assert linesIn("x.md", "# A *title*\ntext with `code` and **strong** and [a link](there) | cell\n- item\n> quoted\n---\n```sql\nselect 'x\n```\nafter") == [
+    "Keyword:# A *title*",
+    "Plain:text with Text:`code` Plain:and Keyword:**strong** Plain:and FunctionName:[a link] Field:(there) Punctuation:| Plain:cell",
+    "Operator:- Plain:item",
+    "Comment:> quoted",
+    "Operator:---",
+    "Keyword:```sql",
+    "Text:select 'x",
+    "Keyword:```",
+    "Plain:after",
+  ]
+}
+
+test "C" {
+  assert linesIn("x.c", "#include \"a.h\"\n// note\n/* two\nlines */ static int f(size_t n) {\n  return n + 0x1F; /* a */ }\nchar c = '\\''; const char *s = \"a\\\"b\";") == [
+    "Keyword:#include Text:\"a.h\"",
+    "Comment:// note",
+    "Comment:/* two",
+    "Comment:lines */ Keyword:static TypeName:int FunctionName:f Punctuation:( TypeName:size_t Plain:n Punctuation:) Punctuation:{",
+    "Keyword:return Plain:n Operator:+ Number:0x1F Punctuation:; Comment:/* a */ Punctuation:}",
+    "TypeName:char Plain:c Operator:= Text:'\\'' Punctuation:; Keyword:const TypeName:char Operator:* Plain:s Operator:= Text:\"a\\\"b\" Punctuation:;",
+  ]
+}
+
+test "shell" {
+  assert linesIn("x.sh", "#!/bin/sh\n# note\nname=\"a \$b\" # after\nif [ -z \"\${x}\" ]; then\n  echo 'two\nlines' \$? a#b\nfi\ncat <<EOF\nnot code \$x\nEOF\necho done") == [
+    "Comment:#!/bin/sh",
+    "Comment:# note",
+    "Field:name Operator:= Text:\"a  Interpolation:\$b Text:\" Comment:# after",
+    "Keyword:if Punctuation:[ Operator:- Plain:z Text:\" Interpolation:\${x} Text:\" Punctuation:] Punctuation:; Keyword:then",
+    "Plain:echo Text:'two",
+    "Text:lines' Interpolation:\$? Plain:a Operator:# Plain:b",
+    "Keyword:fi",
+    "Plain:cat Operator:<< Text:EOF",
+    "Text:not code \$x",
+    "Text:EOF",
+    "Plain:echo Plain:done",
+  ]
+}
+
+test "JSON" {
+  assert shownIn("x.json", "{\"a\": [1, -2.5e3, true, null, \"b\\\"c\"], nope}") == "Punctuation:{ Field:\"a\" Punctuation:: Punctuation:[ Number:1 Punctuation:, Number:-2.5e3 Punctuation:, Keyword:true Punctuation:, Keyword:null Punctuation:, Text:\"b\\\"c\" Punctuation:] Punctuation:, Invalid:nope Punctuation:}"
+}
+
+test "TOML" {
+  assert linesIn("x.toml", "# note\n[a.b]\nname = \"x\" # why\nsome.dotted = 'y'\n\"quoted\" = 1\nlist = [1, true]\nwhen = 2026-11-03T10:00:00Z\ntext = \"\"\"\ntwo\nlines\"\"\"") == [
+    "Comment:# note",
+    "TypeName:[a.b]",
+    "Field:name Operator:= Text:\"x\" Comment:# why",
+    "Field:some Punctuation:. Field:dotted Operator:= Text:'y'",
+    "Field:\"quoted\" Operator:= Number:1",
+    "Field:list Operator:= Punctuation:[ Number:1 Punctuation:, Keyword:true Punctuation:]",
+    "Field:when Operator:= Number:2026-11-03T10:00:00Z",
+    "Field:text Operator:= Text:\"\"\"",
+    "Text:two",
+    "Text:lines\"\"\"",
+  ]
+}
+
+test "which language a file is" {
+  assert stateFor("a/b.slop") == START
+  assert stateFor("notes.txt") == None
+  assert stateFor("Makefile") == None
+  assert stateFor("a.dir/script", firstLine: "#!/bin/sh") != None
+  assert stateFor("a.dir/script", firstLine: "plain words") == None
+  for path in ["x.sql", "x.md", "x.markdown", "x.c", "x.h", "x.sh", "x.bash", "x.json", "x.toml"] {
+    assert stateFor(path) != None
+    assert stateFor(path) != START
+  }
+}
+
+// Each line's tokens, as `shown` has them, though a `lines` of a whole text has no line breaks to show.
+fn shownLine(line: string, tokens: List<Token>): string {
+  let parts = MutList.empty()
+  for token in tokens {
+    let piece = line.slice(token.at, to: token.at + token.length)
+    if !(token.kind is .Plain) {
+      parts.push("${token.kind}:${piece}")
+    } else if !piece.trim().isEmpty() {
+      parts.push("Plain:${piece.trim()}")
+    }
+  }
+  return parts.freeze().join(" ")
+}
+
+fn lines(text: string): List<string> {
+  return linesFrom(text, START)
+}
+
+fn linesIn(path: string, text: string): List<string> {
+  return linesFrom(text, stateFor(path) ?? START)
+}
+
+fn linesFrom(text: string, start: State): List<string> {
+  let out = MutList.empty()
+  var state = start
+  for line in text.split("\n") {
+    let result = highlightLine(line, state)
+    out.push(shownLine(line, result.tokens))
+    state = result.state
+  }
+  return out.freeze()
+}
+
+fn shownIn(path: string, text: string): string {
+  return linesIn(path, text).join(" ")
+}
+
+test "half-typed code in any language still covers every byte" {
+  let starts = ["x.sql", "x.md", "x.c", "x.sh", "x.json", "x.toml"].map(path => stateFor(path) ?? START)
+  let pieces = ["", " ", "\"", "\"\"\"", "'", "'''", "\\", "$", "\$(", "\${", "\${a", "$$", "\$a\$", "<<", "<<-", "<<'", "<<E", "#", "# ", "##", "#include", "/*", "*/", "//", "--", "`", "``", "```", "~~~", "**", "__", "[", "](", "[a](", "[a](b", "[[", "]", "{", "}", "(", "=", "=>", "-", "1", "1.", "1e", "0x", "é", "\"é", "'é", "*é", "[é", "😀", "\0", "\t", "\r", "- ", "> ", "1. ", "|"]
+  for start in starts {
+    for a in pieces {
+      for b in pieces {
+        assertCoveredFrom("${a}${b}", start)
+        assertCoveredFrom("${a}\n${b}\n", start)
+      }
+    }
+  }
+}
+
+fn assertCoveredFrom(text: string, start: State) {
+  var next = 0
+  for token in highlight(text, start: start) {
+    assert token.at == next
+    assert token.length > 0
+    let _ = text.slice(next, to: next + token.length)
+    next += token.length
+  }
+  assert next == text.length
+}
+
+test "half-typed code still covers every byte" {
+  for text in ["", " ", "\n", "\n\n", "\"", "\"\"", "\"\"\"", "\"\"\"\"", "\"\${", "\"\${\"", "\"\${\"\${", "\"\\", "'", "'\\", "/*", "/* /*", "/", "*/", "}", "{", "$", "\${", "$$", "0x", "1.", "1e", "1e+", "a.", "fn", "fn ", ".sql", "x.sql", "x.sql {", "x.sql<", "x.sql<a", "x.sql<a>", "schema", "schema {", "schema sqlite", "x.sql { '", "x.sql { \"", "x.sql { /*", "x.sql { $t$", "x.sql { $t", "x.sql { \${", "x.sql { --", "\r\n", "é", "\"é", "'é", "/*é", "+é", "x.sql {é", "\0", "\t#@`\\", "`", "``", "```", "````", "`a", "```a", "``` ``", "\"\${`", "\"\${```", "'\\\n'"] {
+    assertCovered(text)
+    assertCovered("${text}\nlet x = 1\n")
+    assertCovered("let x = 1\n${text}")
+  }
+}
+
+test "a state tells apart whatever changes the lines after it" {
+  let after = (line: string) => highlightLine(line, START).state
+  assert after("let x = 1") == START
+  assert after("\"never closed") == START
+  assert after("}") == START
+  for line in ["```", "```a", "\"\${```", "/*", "/* /*", "\"\"\"", "\"\${", "\"\${ {", "x.sql {", "x.sql { select '", "x.sql { select \"", "x.sql { /*", "x.sql { $a$", "a.", "a?.", "fn", "let", "\"a\\"] {
+    assert after(line) != START
+  }
+  assert after("/*") != after("/* /*")
+  assert after("\"\${") != after("\"\${ {")
+  assert after("x.sql { $a$") != after("x.sql { $b$")
+  assert after("x.sql { select '") != after("x.sql { select \"")
+  assert after("a.") != after("a?.")
+}
+
+test "a line's tokens start from that line" {
+  let first = highlightLine("/* a", START)
+  assert first.tokens == [Token { kind: .Comment, at: 0, length: 4 }]
+  let second = highlightLine("b */ c", first.state)
+  assert second.tokens == [Token { kind: .Comment, at: 0, length: 4 }, Token { kind: .Plain, at: 4, length: 1 }, Token { kind: .Plain, at: 5, length: 1 }]
+  assert second.state == START
+}

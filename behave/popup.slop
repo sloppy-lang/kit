@@ -1,0 +1,87 @@
+// A popup's behaviour, apart from how it looks: whether it's open, what opened it, and closing on Escape or a press outside it, with the
+// focus put back on what opened it when the keyboard did. It's kept on the element, so a component needs nothing of the program's to
+// have one. The look calls `watch` with its own box each frame it's drawn.
+//
+//   let picker = popup(key: "columns")
+//   let it = interact(key: "columns", focusable: true)
+//   Box(...) { Text("Columns") }                   // the trigger, as it looks
+//   if it.clicked { picker.toggle(from: it) }
+//   if picker.isOpen() {
+//     Anchored(to: picker.trigger()) {
+//       let box = interact()
+//       Box(...) { ... }                            // the popup, as it looks
+//       picker.watch(box)
+//     }
+//   }
+import std/gooey.*
+
+pub type Popup = { kept: Kept }
+
+// The popup at what's declared next here, by its place, or with `key` by the key.
+pub fn popup(key: string = ""): Popup {
+  let p = Popup { kept: kept(key: key) }
+  // All its values are asked for each frame, so none is dropped while it's declared.
+  let _ = p.kept.bool("open")
+  let _ = p.kept.int("trigger")
+  let _ = p.kept.bool("byKeyboard")
+  let _ = p.kept.bool("seen")
+  return p
+}
+
+pub fn Popup.isOpen(self): bool { return self.kept.bool("open") }
+
+// The id of what opened it, for `Anchored(to:)`.
+pub fn Popup.trigger(self): int { return self.kept.int("trigger") }
+
+// Opens it from `from`, what was pressed to open it, or closes it if it's open.
+pub fn Popup.toggle(self, from: Interaction) {
+  if self.isOpen() { self.close() } else { self.open(from: from) }
+}
+
+// Names what opens it, each frame, so `show` can open it from elsewhere, as a key does.
+pub fn Popup.from(self, it: Interaction) { if !self.isOpen() { self.kept.setInt("trigger", to: it.id) } }
+
+// Opens it from what `from` named, as the keyboard would, so closing it puts the focus back there.
+pub fn Popup.show(self) {
+  if self.isOpen() || self.trigger() == 0 { return }
+  self.kept.setBool("open", to: true)
+  self.kept.setBool("byKeyboard", to: true)
+}
+
+// Whether it opened since this was last asked, however it was opened: for moving the focus into it.
+pub fn Popup.justOpened(self): bool {
+  let was = self.kept.bool("seen")
+  self.kept.setBool("seen", to: self.isOpen())
+  return self.isOpen() && !was
+}
+
+pub fn Popup.open(self, from: Interaction) {
+  self.kept.setBool("open", to: true)
+  self.kept.setInt("trigger", to: from.id)
+  self.kept.setBool("byKeyboard", to: from.focusVisible)
+}
+
+// Closes it, and puts the focus back on what opened it if the keyboard opened it.
+pub fn Popup.close(self) {
+  if !self.isOpen() { return }
+  self.kept.setBool("open", to: false)
+  if self.kept.bool("byKeyboard") { focusOn(self.trigger()) }
+}
+
+// Called each frame it's drawn, with the interaction of its own box: Escape, or a press of the pointer outside it and outside what
+// opened it, closes it. What opened it closes it with `toggle`.
+pub fn Popup.watch(self, box: Interaction) {
+  if !self.isOpen() { return }
+  if keyPresses().any(p => p.key == .Escape) {
+    self.close()
+    return
+  }
+  if mousePressed() {
+    let x = mouseX()
+    let y = mouseY()
+    let opener = Interaction { id: self.trigger(), hovered: false, held: false, pressed: false, clicked: false }
+    if !within(boxOf(box), x, y) && !within(boxOf(opener), x, y) { self.close() }
+  }
+}
+
+fn within(b: ItemBox, x: float, y: float): bool { return b.w > 0.0 && x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h }

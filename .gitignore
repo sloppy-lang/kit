@@ -1,0 +1,6 @@
+# What a UI test that didn't look like its golden drew, and where it differed.
+*.actual.png
+*.diff.png
+# The pinned sloppy-lang and its compiler, which ./compiler.sh makes.
+.sloppy/
+build/

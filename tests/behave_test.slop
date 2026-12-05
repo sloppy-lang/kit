@@ -1,0 +1,112 @@
+// The kit's behaviours, driven as a person would, with no display.
+import std/gooey.*
+import behave
+
+fn tabs() {
+  for p in keyPresses() {
+    if p.key == .Tab { if p.shift { focusPrevious() } else { focusNext() } }
+  }
+}
+
+component PickerView() {
+  Window("picker", width: 400, height: 300) {
+    tabs()
+    Box(direction: .Column, pad: 12, gap: 8) {
+      let picker = behave.popup(key: "picker")
+      let it = interact(key: "Columns", focusable: true)
+      it.describe(.Button, "Columns")
+      Box(width: .Fit, padX: 10, height: .Fixed(26.0), alignY: .Center) { Text("Columns") }
+      if it.clicked { picker.toggle(from: it) }
+      if picker.isOpen() {
+        Anchored(to: picker.trigger()) {
+          let box = interact()
+          Box(direction: .Column, pad: 8, width: .Fixed(160.0)) {
+            Text("Name")
+            Text("Size")
+          }
+          picker.watch(box)
+        }
+      }
+      Text("Below")
+    }
+  }
+}
+
+test "a popup opens from its trigger, and Escape or a press outside closes it, but not a press inside" {
+  let ui = UiTest.open(() => PickerView())
+  assert ui.click("Columns")
+  assert ui.shows("Size")
+  assert ui.click("Size") // inside: it stays
+  assert ui.shows("Name")
+  ui.press("Escape")
+  assert ui.gone("Size")
+  assert ui.click("Columns")
+  assert ui.shows("Size")
+  ui.send("click 380 280") // outside
+  assert ui.gone("Size")
+}
+
+test "a popup the keyboard opened gives the focus back to what opened it when it closes" {
+  let ui = UiTest.open(() => PickerView())
+  ui.press("Tab")
+  assert ui.find("Columns", .Button)?.focused == Some(true)
+  ui.press("Enter")
+  assert ui.shows("Size")
+  ui.press("Escape")
+  assert ui.gone("Size")
+  assert ui.find("Columns", .Button)?.focused == Some(true)
+}
+
+mutable type Chosen = { var name: string }
+
+component ToolsView(c: Chosen) {
+  Window("tools", width: 400, height: 120) {
+    tabs()
+    Box(direction: .Row, pad: 12, gap: 4) {
+      if Button("Before") { c.name = "before" }
+      let group = behave.roving(count: 4, key: "tools")
+      Box(direction: .Row, gap: 4) {
+        for name in ["Cut", "Copy", "Paste", "Delete"] {
+          let it = group.item(["Cut", "Copy", "Paste", "Delete"].indexOf(name) ?? 0, key: name)
+          it.describe(.Button, name)
+          Box(width: .Fit, padX: 8, height: .Fixed(26.0), alignY: .Center) { Text(name) }
+          if it.clicked { c.name = name }
+        }
+      }
+      if Button("After") { c.name = "after" }
+    }
+  }
+}
+
+test "a group is one Tab stop, the arrow keys move within it and round, and Home and End go to its ends" {
+  let c = Chosen { name: "" }
+  let ui = UiTest.open(() => ToolsView(c))
+  ui.press("Tab")
+  assert ui.find("Before", .Button)?.focused == Some(true)
+  ui.press("Tab")
+  assert ui.find("Cut", .Button)?.focused == Some(true) // the group, at its current item
+  ui.press("Tab")
+  assert ui.find("After", .Button)?.focused == Some(true) // and past it in one
+  ui.press("Shift+Tab")
+  ui.press("Right")
+  ui.press("Right")
+  assert ui.find("Paste", .Button)?.focused == Some(true)
+  ui.press("Enter")
+  assert c.name == "Paste"
+  ui.press("End")
+  assert ui.find("Delete", .Button)?.focused == Some(true)
+  ui.press("Right")
+  assert ui.find("Cut", .Button)?.focused == Some(true) // round
+  ui.press("Tab")
+  ui.press("Shift+Tab")
+  assert ui.find("Cut", .Button)?.focused == Some(true) // it comes back to where it was
+}
+
+test "a click makes an item the group's current one" {
+  let c = Chosen { name: "" }
+  let ui = UiTest.open(() => ToolsView(c))
+  assert ui.click("Copy")
+  ui.press("Tab")
+  ui.press("Tab")
+  assert ui.find("Copy", .Button)?.focused == Some(true)
+}

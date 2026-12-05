@@ -1,0 +1,152 @@
+// The kit's dialog, select, action row and splitter, driven as a person would, with no display.
+import std/gooey.*
+import theme
+import behave
+
+fn tabKeys() {
+  for p in keyPresses() {
+    if p.key == .Tab { if p.shift { focusPrevious() } else { focusNext() } }
+  }
+}
+
+fn place(row: string): (int, int, int, int) {
+  let at = row.split("  ").last() ?? ""
+  let (xy, wh) = at.splitOnce(" ") ?? ("0,0", "0x0")
+  let (xs, ys) = xy.splitOnce(",") ?? ("0", "0")
+  let (ws, hs) = wh.splitOnce("x") ?? ("0", "0")
+  return (xs.toInt() ?? 0, ys.toInt() ?? 0, ws.toInt() ?? 0, hs.toInt() ?? 0)
+}
+
+fn rowOf(ui: UiTest, text: string): string { return ui.tree().split("\n").find(r => r.contains("\"${text}\"")) ?? "" }
+
+mutable type Asked = { var open: bool, var said: string, var under: int }
+
+component AskView(a: Asked, width: int) {
+  Window("ask", width: width, height: 300) {
+    tabKeys()
+    Box(direction: .Column, pad: 12, gap: 8) {
+      if theme.TextButton("Under", interaction: Some(interact(key: "under", focusable: true))) { a.under += 1 }
+      Text("Said ${a.said}")
+    }
+    if a.open {
+      if let answer = theme.Dialog("delete", title: "Delete permanently?", choices: [theme.choice("Cancel", action: "cancel"), theme.choice("Delete", action: "delete", danger: true)], cancel: "cancel", subject: "a_name_with_no_spaces_that_goes_on_and_on_and_on_and_on.tar.gz", detail: "It holds 3.2 GB, and this can't be undone.") {
+        a.said = answer
+        a.open = false
+      }
+    }
+  }
+}
+
+test "a dialog starts on its first choice, keeps Tab among its choices, and answers with the one Enter is on" {
+  let a = Asked { open: true, said: "", under: 0 }
+  let ui = UiTest.open(() => AskView(a, 640))
+  assert ui.find("Cancel", role: .Button)?.focused == Some(true)
+  for _ in 0..4 {
+    ui.press("Tab")
+    assert ui.find("Under", role: .Button)?.focused == Some(false)
+  }
+  assert ui.find("Cancel", role: .Button)?.focused == Some(true) // round the two, twice
+  ui.press("Right")
+  ui.press("Enter")
+  assert ui.shows("Said delete")
+  assert ui.gone("Delete", role: .Button)
+}
+
+test "Esc cancels a dialog, and a narrow window gets a narrower one" {
+  let a = Asked { open: true, said: "", under: 0 }
+  let ui = UiTest.open(() => AskView(a, 640))
+  ui.press("Escape")
+  assert ui.shows("Said cancel")
+  a.open = true
+  ui.send("resize 280 300")
+  ui.send("wait 1")
+  let (x, _, w, _) = place(rowOf(ui, "Delete"))
+  assert x + w <= 280 - 16 // inside the panel, inside the window
+}
+
+mutable type Picked = { var at: int }
+
+component SelectView(p: Picked, bottom: bool) {
+  Window("select", width: 400, height: 300) {
+    tabKeys()
+    Box(direction: .Column, pad: 12, gap: 8, height: .Grow, alignY: if bottom { .End } else { .Start }) {
+      Text("Picked ${p.at}")
+      if let i = theme.Select("Sort", ["Name", "Size", "Modified", "Kind"], p.at, width: .Fixed(160.0)) { p.at = i }
+    }
+  }
+}
+
+test "a select opens on a click, moves with the arrow keys and picks with Enter" {
+  let p = Picked { at: 1 }
+  let ui = UiTest.open(() => SelectView(p, bottom: false))
+  assert ui.click("Sort", role: .Button)
+  assert ui.shows("Modified", role: .MenuItem)
+  assert ui.find("Size", role: .MenuItem)?.focused == Some(true)
+  ui.press("Down")
+  ui.press("Enter")
+  assert ui.shows("Picked 2")
+  assert ui.gone("Kind", role: .MenuItem)
+}
+
+test "a select at the window's bottom opens upwards, and Esc closes it" {
+  let p = Picked { at: 0 }
+  let ui = UiTest.open(() => SelectView(p, bottom: true))
+  assert ui.click("Sort", role: .Button)
+  assert ui.shows("Kind", role: .MenuItem)
+  let (_, sy, _, _) = place(rowOf(ui, "Sort"))
+  let (_, ky, _, _) = place(rowOf(ui, "Kind"))
+  assert ky < sy
+  ui.press("Escape")
+  assert ui.gone("Kind", role: .MenuItem)
+}
+
+mutable type Row = { actions: theme.Actions<string>, var did: string }
+
+component RowView(r: Row) {
+  Window("row", width: 400, height: 300) {
+    tabKeys()
+    Box(direction: .Column, pad: 12, gap: 8) {
+      Box(width: .Fixed(124.0), height: .Fit) {
+        let all = ["Cut", "Copy", "Paste", "Rename", "Delete", "Share"].map(n => theme.action(.Copy, name: n, action: n))
+        if let d = theme.ActionRow(r.actions, all) { r.did = d }
+      }
+      Text("Did ${r.did}")
+    }
+  }
+}
+
+test "an action row shows what fits and folds the rest into More" {
+  let r = Row { actions: theme.Actions.new(), did: "" }
+  let ui = UiTest.open(() => RowView(r))
+  assert ui.shows("Paste", role: .Button) // 124 points: three, and More
+  assert ui.gone("Rename", role: .Button)
+  assert ui.click("More", role: .Button)
+  assert ui.click("Delete", role: .MenuItem)
+  assert ui.shows("Did Delete")
+}
+
+component SplitView() {
+  Window("split", width: 600, height: 300) {
+    tabKeys()
+    let side = behave.split(key: "side", start: 200.0, least: 120.0, most: 300.0)
+    Box(direction: .Row, height: .Grow) {
+      Box(width: .Fixed(side.size()), height: .Grow) { Text("Side ${int(side.size())}") }
+      theme.Splitter(side, name: "Sidebar width")
+      Box(width: .Grow, height: .Grow) {}
+    }
+  }
+}
+
+test "a splitter takes the arrow keys, Home and End, and stays between its least and most" {
+  let ui = UiTest.open(() => SplitView())
+  ui.press("Tab")
+  assert ui.find("Sidebar width", role: .Slider)?.focused == Some(true)
+  ui.press("Right")
+  assert ui.shows("Side 216")
+  ui.press("End")
+  assert ui.shows("Side 300")
+  ui.press("Right")
+  assert ui.shows("Side 300")
+  ui.press("Home")
+  assert ui.shows("Side 120")
+}

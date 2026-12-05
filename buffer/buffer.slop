@@ -1,0 +1,543 @@
+// A file being edited, as a list of its lines. Nothing here knows about the screen.
+//
+// Lines suit code: an edit only rewrites the line it's on, finding a line is one step however big the file is, and only a change in the number of lines moves
+// anything, a pointer per line. Undo keeps what each edit changed, not copies of the text. Colours are kept as the highlighter's state at the start of each line,
+// worked out only as far as something asks. An edit only redoes lines until the state is what it was.
+import highlight { State, Token, highlightLine }
+import std/collections { MutMap }
+
+pub type Pos = { line: int, at: int } // `at` is in bytes, always where a character starts
+
+pub fn Pos.isBefore(self, other: Pos): bool {
+  return self.line < other.line || (self.line == other.line && self.at < other.at)
+}
+
+pub type Selection = { anchor: Pos, caret: Pos }
+
+pub fn Selection.low(self): Pos {
+  return if self.caret.isBefore(self.anchor) { self.caret } else { self.anchor }
+}
+
+pub fn Selection.high(self): Pos {
+  return if self.caret.isBefore(self.anchor) { self.anchor } else { self.caret }
+}
+
+pub fn Selection.isEmpty(self): bool {
+  return self.anchor == self.caret
+}
+
+pub fn at(pos: Pos): Selection {
+  return Selection { anchor: pos, caret: pos }
+}
+
+// The kind of edit, which decides whether undo takes it together with the one before.
+pub type EditKind =
+  | Typing
+  | Deleting
+  | Whole
+
+type Edit = {
+  from: Pos,
+  removed: string,
+  inserted: string,
+  before: Selection,
+  after: Selection,
+  id: int,
+  kind: EditKind,
+  time: float,
+}
+
+// A pause this long starts a new step of undo.
+let JOIN_SECONDS = 1.0
+
+// Limits on how much undo is kept, whichever is reached first. The newest step is always kept. Both are far beyond an afternoon's typing plus a few whole files replaced.
+let LONG_LINE = 1024
+let UNDO_STEPS_KEPT = 10000
+let UNDO_BYTES_KEPT = 64 * 1024 * 1024
+
+// Past this many lines added or removed, building a new list is quicker than moving the lines after them each time.
+let REBUILD_ABOVE = 256
+
+// Filled in only as far as `coloursThrough` has been asked for. `known` is the last line whose state is certainly right. After an edit, the old states after it
+// are still there, up to `resume`, and they're right again from the first line at or after `dirtyEnd` whose state comes out the same.
+mutable type Colours = {
+  var states: MutList<State>,
+  var known: int,
+  var resume: int,
+  var dirtyEnd: int,
+  var longLines: MutMap<int, List<Token>>, // what long lines came to, for this version of the text
+  var longLinesVersion: int,
+}
+
+pub mutable opaque type Buffer = {
+  var lines: MutList<string>,
+  pub crlf: bool,
+  colours: Colours?,
+  undoStack: MutList<Edit>,
+  redoStack: MutList<Edit>,
+  var nextId: int,
+  var savedId: int,
+  pub var version: int,
+  var undoBytes: int, // of what's in both stacks
+  var emptyId: int, // the id of the last edit forgotten: what an empty undo stack means it's back to
+}
+
+// If every line ends in CRLF, that's kept as a fact about the file. Otherwise a `\r` is just part of the text, so saving never changes what wasn't edited.
+// `start` is the state the first line starts in, for a language that has colours, as `stateFor` gives it.
+pub fn Buffer.ofText(text: string, start: State?): Buffer {
+  let parts = text.split("\n")
+  var crlf = parts.length > 1
+  for i, part in parts {
+    if i < parts.length - 1 && !part.endsWith("\r") {
+      crlf = false
+      break
+    }
+  }
+  let lines: MutList<string> = MutList.empty()
+  for i, part in parts {
+    lines.push(if crlf && i < parts.length - 1 { part.slice(0, to: part.length - 1) } else { part })
+  }
+  let states: MutList<State> = MutList.empty()
+  if let first = start {
+    for _ in 0..lines.length { states.push(first) }
+  }
+  return Buffer {
+    lines: lines,
+    crlf: crlf,
+    colours: if start is Some { Colours { states: states, known: 0, resume: 0, dirtyEnd: 0, longLines: MutMap.empty(), longLinesVersion: 0 } } else { None },
+    undoStack: MutList.empty(),
+    redoStack: MutList.empty(),
+    nextId: 1,
+    savedId: 0,
+    version: 0,
+    undoBytes: 0,
+    emptyId: 0,
+  }
+}
+
+pub fn Buffer.toText(self): string {
+  return self.lines.freeze().join(if self.crlf { "\r\n" } else { "\n" })
+}
+
+pub fn Buffer.lineCount(self): int {
+  return self.lines.length
+}
+
+pub fn Buffer.line(self, index: int): string {
+  return self.lines[index]
+}
+
+pub fn Buffer.lastPos(self): Pos {
+  return Pos { line: self.lines.length - 1, at: self.lines[self.lines.length - 1].length }
+}
+
+// The nearest place a caret could be: on a line that exists, and not inside a character. A position from another program may be neither.
+pub fn Buffer.clamp(self, pos: Pos): Pos {
+  if pos.line < 0 { return Pos { line: 0, at: 0 } }
+  if pos.line >= self.lines.length { return self.lastPos() }
+  let text = self.lines[pos.line]
+  if pos.at >= text.length { return Pos { line: pos.line, at: text.length } }
+  if pos.at <= 0 { return Pos { line: pos.line, at: 0 } }
+  var at = pos.at
+  while at > 0 && (text.byteAt(at) & 0xC0) == 0x80 { at -= 1 }
+  return Pos { line: pos.line, at: at }
+}
+
+pub fn Buffer.textIn(self, from: Pos, to: Pos): string {
+  if from.line == to.line { return self.lines[from.line].slice(from.at, to: to.at) }
+  let parts: MutList<string> = MutList.empty()
+  parts.push(self.lines[from.line].slice(from.at))
+  for i in from.line + 1..to.line { parts.push(self.lines[i]) }
+  parts.push(self.lines[to.line].slice(0, to: to.at))
+  return parts.freeze().join("\n")
+}
+
+pub fn Buffer.selected(self, selection: Selection): string {
+  return self.textIn(selection.low(), selection.high())
+}
+
+// Where text put at `from` would end.
+fn endOf(from: Pos, text: string): Pos {
+  let newlines = text.split("\n")
+  if newlines.length == 1 { return Pos { line: from.line, at: from.at + text.length } }
+  return Pos { line: from.line + newlines.length - 1, at: newlines[newlines.length - 1].length }
+}
+
+// Replaces `old` lines of `list`, from `first`, with `replacement`, and returns the new list.
+fn spliced<T>(list: MutList<T>, first: int, old: int, replacement: List<T>): MutList<T> {
+  let common = if old < replacement.length { old } else { replacement.length }
+  for i in 0..common { list[first + i] = replacement[i] }
+  let added = replacement.length - common
+  let removed = old - common
+  if added <= REBUILD_ABOVE && removed <= REBUILD_ABOVE {
+    for i in 0..added { list.insert(first + common + i, replacement[common + i]) }
+    for _ in 0..removed { let _ = list.remove(first + common) }
+    return list
+  }
+  let rebuilt: MutList<T> = MutList.empty()
+  for i in 0..first + common { rebuilt.push(list[i]) }
+  for i in common..replacement.length { rebuilt.push(replacement[i]) }
+  for i in first + old..list.length { rebuilt.push(list[i]) }
+  return rebuilt
+}
+
+fn Colours.lineChanged(self, first: int, old: int, new: int) {
+  let delta = new - old
+  let filler = self.states[first]
+  let fillers: MutList<State> = MutList.empty()
+  for _ in 0..new { fillers.push(filler) }
+  self.states = spliced(self.states, first, old, fillers.freeze())
+  let upTo = if self.resume > self.known { self.resume } else { self.known }
+  self.resume = upTo + delta
+  self.dirtyEnd = if self.dirtyEnd >= first + old { self.dirtyEnd + delta } else { first + new }
+  if first < self.known { self.known = first }
+}
+
+// The whole edit, with nothing remembered about it. `from` and `to` are places that exist.
+fn Buffer.replaceRange(self, from: Pos, to: Pos, text: string): Pos {
+  let head = self.lines[from.line].slice(0, to: from.at)
+  let tail = self.lines[to.line].slice(to.at)
+  let oldCount = to.line - from.line + 1
+  self.version += 1
+  let parts = text.split("\n")
+  if let colours = self.colours { colours.lineChanged(from.line, oldCount, parts.length) }
+  if parts.length == 1 {
+    self.lines[from.line] = "${head}${text}${tail}"
+    if oldCount > 1 { self.lines = spliced(self.lines, from.line + 1, oldCount - 1, []) }
+    return Pos { line: from.line, at: from.at + text.length }
+  }
+  let replacement: MutList<string> = MutList.empty()
+  for i, part in parts {
+    let first = if i == 0 { head } else { "" }
+    let last = if i == parts.length - 1 { tail } else { "" }
+    replacement.push("${first}${part}${last}")
+  }
+  self.lines = spliced(self.lines, from.line, oldCount, replacement.freeze())
+  return Pos { line: from.line + parts.length - 1, at: parts[parts.length - 1].length }
+}
+
+// Typing onto the end of what was just typed, or deleting up against what was just deleted, within a moment.
+fn joined(last: Edit, next: Edit): Edit? {
+  if last.kind != next.kind || next.kind == .Whole || next.time - last.time > JOIN_SECONDS { return None }
+  if next.kind == .Typing {
+    if next.removed != "" || next.inserted.contains("\n") || endOf(last.from, last.inserted) != next.from { return None }
+    if last.inserted.endsWith("\n") || (next.inserted == " " && !last.inserted.endsWith(" ")) { return None }
+    return last with { inserted: "${last.inserted}${next.inserted}", after: next.after, time: next.time, id: next.id }
+  }
+  if next.inserted != "" || last.inserted != "" { return None }
+  if next.from == last.from { return last with { removed: "${last.removed}${next.removed}", after: next.after, time: next.time, id: next.id } }
+  if endOf(next.from, next.removed) == last.from { return last with { from: next.from, removed: "${next.removed}${last.removed}", after: next.after, time: next.time, id: next.id } }
+  return None
+}
+
+fn Edit.bytes(self): int {
+  return self.removed.length + self.inserted.length
+}
+
+fn Buffer.remember(self, edit: Edit) {
+  for undone in self.redoStack.freeze() { self.undoBytes -= undone.bytes() }
+  self.redoStack.clear()
+  self.undoBytes += edit.bytes()
+  if let last = self.undoStack.get(self.undoStack.length - 1), let both = joined(last, edit) {
+    self.undoStack[self.undoStack.length - 1] = both
+    return
+  }
+  self.undoStack.push(edit)
+  self.forgetOldEdits(UNDO_STEPS_KEPT, UNDO_BYTES_KEPT)
+}
+
+fn Buffer.forgetOldEdits(self, steps: int, bytes: int) {
+  while self.undoStack.length > 1 && (self.undoStack.length > steps || self.undoBytes > bytes) {
+    let oldest = self.undoStack.remove(0)
+    self.undoBytes -= oldest.bytes()
+    self.emptyId = oldest.id
+  }
+}
+
+// Replaces what's between two places with `text`, as an edit that can be undone, and returns where the caret goes. `before` is what undo puts back.
+pub fn Buffer.edit(self, from: Pos, to: Pos, text: string, before: Selection, kind: EditKind, time: float): Selection {
+  let start = self.clamp(from)
+  let end = self.clamp(to)
+  let removed = self.textIn(start, end)
+  let caret = self.replaceRange(start, end, text)
+  let after = at(caret)
+  self.remember(Edit { from: start, removed: removed, inserted: text, before: before, after: after, id: self.nextId, kind: kind, time: time })
+  self.nextId += 1
+  return after
+}
+
+pub fn Buffer.undo(self): Selection? {
+  let edit = self.undoStack.pop() else { return None }
+  let _ = self.replaceRange(edit.from, endOf(edit.from, edit.inserted), edit.removed)
+  self.redoStack.push(edit)
+  return edit.before
+}
+
+pub fn Buffer.redo(self): Selection? {
+  let edit = self.redoStack.pop() else { return None }
+  let _ = self.replaceRange(edit.from, endOf(edit.from, edit.removed), edit.inserted)
+  self.undoStack.push(edit)
+  return edit.after
+}
+
+// Whether it differs from what was last saved. Undoing back to that point counts as not.
+pub fn Buffer.isDirty(self): bool {
+  let top = self.undoStack.get(self.undoStack.length - 1)
+  return (if let edit = top { edit.id } else { self.emptyId }) != self.savedId
+}
+
+pub fn Buffer.markSaved(self) {
+  let top = self.undoStack.get(self.undoStack.length - 1)
+  self.savedId = if let edit = top { edit.id } else { self.emptyId }
+}
+
+// Makes this the whole text, as one edit of only the lines that differ, so what's above and below stays put. Does nothing if it's the same.
+pub fn Buffer.setText(self, text: string, before: Selection, time: float): Selection {
+  let parts = text.split("\n")
+  var first = 0
+  while first < parts.length && first < self.lines.length && parts[first] == self.lines[first] { first += 1 }
+  if first == parts.length && first == self.lines.length { return before }
+  var fromEnd = 0
+  while fromEnd < parts.length - first && fromEnd < self.lines.length - first && parts[parts.length - 1 - fromEnd] == self.lines[self.lines.length - 1 - fromEnd] { fromEnd += 1 }
+  let keptLines: MutList<string> = MutList.empty()
+  for i in first..parts.length - fromEnd { keptLines.push(parts[i]) }
+  let lastOld = self.lines.length - 1 - fromEnd
+  // From the start of the first different line to the end of the last. If the old or the new text has no different lines, the edit runs to where the next
+  // line starts instead.
+  let inserted = keptLines.freeze().join("\n")
+  if first > lastOld {
+    // Only lines added.
+    if first < self.lines.length {
+      let _ = self.edit(Pos { line: first, at: 0 }, Pos { line: first, at: 0 }, "${inserted}\n", before, .Whole, time)
+    } else {
+      let _ = self.edit(self.lastPos(), self.lastPos(), "\n${inserted}", before, .Whole, time)
+    }
+  } else if first >= parts.length - fromEnd {
+    // Only lines taken away.
+    if lastOld + 1 < self.lines.length {
+      let _ = self.edit(Pos { line: first, at: 0 }, Pos { line: lastOld + 1, at: 0 }, "", before, .Whole, time)
+    } else {
+      let _ = self.edit(Pos { line: first - 1, at: self.lines[first - 1].length }, self.lastPos(), "", before, .Whole, time)
+    }
+  } else {
+    let _ = self.edit(Pos { line: first, at: 0 }, Pos { line: lastOld, at: self.lines[lastOld].length }, inserted, before, .Whole, time)
+  }
+  let caret = self.clamp(before.caret)
+  return Selection { anchor: self.clamp(before.anchor), caret: caret }
+}
+
+// After this, the state each line up to this one starts in is right.
+fn Buffer.coloursThrough(self, line: int) {
+  let colours = self.colours else { return }
+  let goal = if line < self.lines.length { line } else { self.lines.length - 1 }
+  while colours.known < goal {
+    let next = highlightLine(self.lines[colours.known], colours.states[colours.known]).state
+    let index = colours.known + 1
+    if index >= colours.dirtyEnd && index <= colours.resume && colours.states[index] == next {
+      colours.known = colours.resume
+    } else {
+      // Most lines end as they started, and they can all share it.
+      colours.states[index] = if next == colours.states[colours.known] { colours.states[colours.known] } else { next }
+      colours.known = index
+    }
+  }
+}
+
+// A line's colours, or `None` if this isn't a file that has any.
+pub fn Buffer.tokens(self, line: int): List<Token>? {
+  let colours = self.colours else { return None }
+  self.coloursThrough(line)
+  let text = self.lines[line]
+  if text.length < LONG_LINE { return highlightLine(text, colours.states[line]).tokens }
+  // Colouring one of these every frame would be felt, and frames mostly draw what hasn't changed.
+  if colours.longLinesVersion != self.version {
+    colours.longLines = MutMap.empty()
+    colours.longLinesVersion = self.version
+  }
+  if let known = colours.longLines.get(line) { return known }
+  let tokens = highlightLine(text, colours.states[line]).tokens
+  colours.longLines.put(line, tokens)
+  return tokens
+}
+
+// The next and previous places a caret can be, going over line ends.
+pub fn Buffer.after(self, pos: Pos): Pos {
+  let text = self.lines[pos.line]
+  if pos.at < text.length { return Pos { line: pos.line, at: pos.at + text.charAt(pos.at).byteLength() } }
+  return if pos.line + 1 < self.lines.length { Pos { line: pos.line + 1, at: 0 } } else { pos }
+}
+
+pub fn Buffer.before(self, pos: Pos): Pos {
+  if pos.at == 0 {
+    return if pos.line > 0 { Pos { line: pos.line - 1, at: self.lines[pos.line - 1].length } } else { pos }
+  }
+  let text = self.lines[pos.line]
+  var at = pos.at - 1
+  while at > 0 && (text.byteAt(at) & 0xC0) == 0x80 { at -= 1 }
+  return Pos { line: pos.line, at: at }
+}
+
+type CharClass =
+  | Word
+  | Space
+  | Mark
+
+fn classOf(c: Char): CharClass {
+  if c.isAsciiLetter() || c.isAsciiDigit() || c == '_' || c.code() >= 0x80 { return .Word }
+  return if c == ' ' || c == '\t' { .Space } else { .Mark }
+}
+
+// The start of the word or run of punctuation before this, past any space. At the start of a line, the end of the one before.
+pub fn Buffer.wordBefore(self, pos: Pos): Pos {
+  if pos.at == 0 { return self.before(pos) }
+  let text = self.lines[pos.line]
+  var at = self.before(pos).at
+  while at > 0 && classOf(text.charAt(at)) == .Space { at = self.before(Pos { line: pos.line, at: at }).at }
+  let kind = classOf(text.charAt(at))
+  while at > 0 {
+    let back = self.before(Pos { line: pos.line, at: at }).at
+    if classOf(text.charAt(back)) != kind { break }
+    at = back
+  }
+  return Pos { line: pos.line, at: at }
+}
+
+// The end of the word or run of punctuation after this, past any space. At the end of a line, the start of the next.
+pub fn Buffer.wordAfter(self, pos: Pos): Pos {
+  let text = self.lines[pos.line]
+  if pos.at >= text.length { return self.after(pos) }
+  var at = pos.at
+  while at < text.length && classOf(text.charAt(at)) == .Space { at += 1 }
+  if at >= text.length { return Pos { line: pos.line, at: text.length } }
+  let kind = classOf(text.charAt(at))
+  while at < text.length && classOf(text.charAt(at)) == kind { at += text.charAt(at).byteLength() }
+  return Pos { line: pos.line, at: at }
+}
+
+// What a double click selects: the word, spaces or punctuation it landed on.
+pub fn Buffer.wordAround(self, pos: Pos): Selection {
+  let text = self.lines[pos.line]
+  if text.isEmpty() { return at(pos) }
+  let on = if pos.at < text.length { pos.at } else { self.before(pos).at }
+  let kind = classOf(text.charAt(on))
+  var start = on
+  while start > 0 {
+    let back = self.before(Pos { line: pos.line, at: start }).at
+    if classOf(text.charAt(back)) != kind { break }
+    start = back
+  }
+  var end = on
+  while end < text.length && classOf(text.charAt(end)) == kind { end += text.charAt(end).byteLength() }
+  return Selection { anchor: Pos { line: pos.line, at: start }, caret: Pos { line: pos.line, at: end } }
+}
+
+// Home goes to where a line's text starts, and from there to its very start.
+pub fn Buffer.home(self, pos: Pos): Pos {
+  let text = self.lines[pos.line]
+  var first = 0
+  while first < text.length && (text.byteAt(first) == 32 || text.byteAt(first) == 9) { first += 1 }
+  return Pos { line: pos.line, at: if pos.at == first { 0 } else { first } }
+}
+
+pub fn Buffer.indentOf(self, line: int): string {
+  let text = self.lines[line]
+  var first = 0
+  while first < text.length && (text.byteAt(first) == 32 || text.byteAt(first) == 9) { first += 1 }
+  return text.slice(0, to: first)
+}
+
+// The lines a selection touches, first and last. One that ends at the very start of a line doesn't touch it.
+pub fn Buffer.selectedLines(self, selection: Selection): (int, int) {
+  let low = selection.low()
+  let high = selection.high()
+  return (low.line, if high.at == 0 && high.line > low.line { high.line - 1 } else { high.line })
+}
+
+pub fn Buffer.linesBetween(self, first: int, last: int): List<string> {
+  let lines: MutList<string> = MutList.empty()
+  for line in first..last + 1 { lines.push(self.lines[line]) }
+  return lines.freeze()
+}
+
+// Puts `indent` at the start of each line a selection touches, blank ones aside, or with `outdent` takes one off each, or a space or tab
+// where there's less. It's one step of undo, and the selection moves with the text. Tab within a line, to the next stop, is left to the
+// caller, which knows how wide the text before the caret is.
+pub fn Buffer.indentLines(self, selection: Selection, indent: string, outdent: bool, time: float): Selection {
+  let low = selection.low()
+  let (first, last) = self.selectedLines(selection)
+  let changed: MutList<string> = MutList.empty()
+  var firstDelta = 0
+  var lastDelta = 0
+  for line in first..last + 1 {
+    let text = self.lines[line]
+    let next = if !outdent {
+      if text.isEmpty() { text } else { "${indent}${text}" }
+    } else if text.startsWith(indent) {
+      text.slice(indent.length)
+    } else if text.startsWith(" ") || text.startsWith("\t") {
+      text.slice(1)
+    } else {
+      text
+    }
+    if line == first { firstDelta = next.length - text.length }
+    if line == last { lastDelta = next.length - text.length }
+    changed.push(next)
+  }
+  let _ = self.edit(Pos { line: first, at: 0 }, Pos { line: last, at: self.lines[last].length }, changed.freeze().join("\n"), selection, .Whole, time)
+  let moved = (pos: Pos) => {
+    let delta = if pos.line == low.line { firstDelta } else if pos.line == last { lastDelta } else { 0 }
+    return self.clamp(Pos { line: pos.line, at: (pos.at + delta).max(0) })
+  }
+  return Selection { anchor: moved(selection.anchor), caret: moved(selection.caret) }
+}
+
+// Puts `marker` and a space on the lines a selection touches, lined up at the least indented of them, or takes it off if they all have it,
+// as one step of undo. Blank lines stay as they are. With only blank lines there's nothing to do, and it returns `None`.
+pub fn Buffer.toggleComment(self, selection: Selection, marker: string, time: float): Selection? {
+  let (first, last) = self.selectedLines(selection)
+  let lines = self.linesBetween(first, last)
+  let written = lines.filter(line => !line.trim().isEmpty())
+  if written.isEmpty() { return None }
+  let removing = written.all(line => line.trimStart(ascii: true).startsWith(marker))
+  let indent = written.map(line => line.length - line.trimStart(ascii: true).length).sortedBy(n => n)[0]
+  let changed: MutList<string> = MutList.empty()
+  let cuts: MutList<(int, int, int)> = MutList.empty() // where on each line, how much went and how much came
+  for line in lines {
+    if line.trim().isEmpty() {
+      changed.push(line)
+      cuts.push((0, 0, 0))
+    } else if removing {
+      let start = line.length - line.trimStart(ascii: true).length
+      let gone = if line.slice(start).startsWith("${marker} ") { marker.length + 1 } else { marker.length }
+      changed.push("${line.slice(0, to: start)}${line.slice(start + gone)}")
+      cuts.push((start, gone, 0))
+    } else {
+      changed.push("${line.slice(0, to: indent)}${marker} ${line.slice(indent)}")
+      cuts.push((indent, 0, marker.length + 1))
+    }
+  }
+  let _ = self.edit(Pos { line: first, at: 0 }, Pos { line: last, at: self.lines[last].length }, changed.freeze().join("\n"), selection, .Whole, time)
+  let moved = (pos: Pos) => {
+    if pos.line < first || pos.line > last { return pos }
+    let (start, gone, came) = cuts.freeze()[pos.line - first]
+    if pos.at < start { return pos }
+    return Pos { line: pos.line, at: if pos.at < start + gone { start } else { pos.at - gone + came } }
+  }
+  return Some(Selection { anchor: moved(selection.anchor), caret: moved(selection.caret) })
+}
+
+// Where this text occurs, in order, up to a limit far beyond what anyone reads. Matches are exact and within a line.
+pub fn Buffer.findAll(self, query: string): List<Pos> {
+  let found: MutList<Pos> = MutList.empty()
+  if query.isEmpty() { return [] }
+  for line in 0..self.lines.length {
+    let text = self.lines[line]
+    var from = 0
+    while let hit = text.indexOf(query, from: from) {
+      found.push(Pos { line: line, at: hit })
+      if found.length >= 100000 { return found.freeze() }
+      from = hit + query.length
+    }
+  }
+  return found.freeze()
+}

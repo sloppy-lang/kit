@@ -1,0 +1,63 @@
+// One Tab stop for a group, as a toolbar, a tab strip or a list: Tab reaches the group once, at its current item, and the arrow keys move
+// within it, Left and Right `across` or Up and Down, with Home and End to its ends, round from one end to the other with `loop`. A
+// click makes an item current too. The current item is kept on the element, so the group needs nothing of the program's; a program
+// that wants it, as a tab strip's open tab, sets it with `setCurrent`.
+//
+//   let group = roving(count: tools.length)
+//   Box(direction: .Row) {
+//     for i in 0..tools.length {
+//       let it = group.item(i, key: tools[i].name)
+//       ... the tool's box, as it looks, showing it.focusVisible ...
+//     }
+//   }
+import std/gooey.*
+
+pub type Roving = { kept: Kept, count: int, across: bool, loop: bool }
+
+// The group at what's declared next here, by its place, or with `key` by the key.
+pub fn roving(count: int, key: string = "", across: bool = true, loop: bool = true): Roving {
+  let r = Roving { kept: kept(key: key), count, across, loop }
+  let _ = r.kept.int("current")
+  let _ = r.kept.int("move", initial: -1)
+  return r
+}
+
+// Which item Tab reaches, kept within the group as it shrinks.
+pub fn Roving.current(self): int {
+  let at = self.kept.int("current")
+  return if self.count == 0 { 0 } else if at >= self.count { self.count - 1 } else if at < 0 { 0 } else { at }
+}
+
+pub fn Roving.setCurrent(self, index: int) { self.kept.setInt("current", to: index) }
+
+// Gives the current item the focus as it's next declared, as a list that's just opened does.
+pub fn Roving.focusCurrent(self) { self.kept.setInt("move", to: self.current()) }
+
+// The interaction of item `index`, called just before its box, as `interact` is: only the current item can have the focus, and while it
+// has it the keys move to another, which then takes the focus.
+pub fn Roving.item(self, index: int, key: string? = None): Interaction {
+  let current = self.current()
+  let it = interact(key: key, focusable: index == current)
+  if self.kept.int("move", initial: -1) == index {
+    focusOn(it.id)
+    self.kept.setInt("move", to: -1)
+  }
+  if it.clicked { self.setCurrent(index) }
+  if it.focused && self.count > 0 {
+    var next = current
+    for p in keyPresses() {
+      if p.ctrl || p.alt || p.super { continue }
+      let back = if self.across { p.key == .Left } else { p.key == .Up }
+      let on = if self.across { p.key == .Right } else { p.key == .Down }
+      if back { next = if next > 0 { next - 1 } else if self.loop { self.count - 1 } else { 0 } }
+      if on { next = if next < self.count - 1 { next + 1 } else if self.loop { 0 } else { self.count - 1 } }
+      if p.key == .Home { next = 0 }
+      if p.key == .End { next = self.count - 1 }
+    }
+    if next != current {
+      self.setCurrent(next)
+      self.kept.setInt("move", to: next)
+    }
+  }
+  return it
+}

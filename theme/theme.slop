@@ -1,0 +1,228 @@
+// The desktop kit: the sizes and pieces the tools are built from, taken from the Desktop kit page of the `sloppy-gooey` Paper file. A tool's
+// code is layout, and its look comes from here. The colours are Gooey's palette, `COLOR_*`, which includes the kit's edge, sheen, glow and
+// focus.
+//
+// Surfaces lighten as they rise: the ground under a bar or a window, a panel for what floats over it, raised for a menu. There's one hover,
+// `COLOR_GLOW`, and one selection, the hairline's fill. A level is white on a hairline track, and only progress is blue.
+import std/gooey.*
+
+pub let PANEL_RADIUS = 12.0 // popups, the launcher, notifications and the OSD
+pub let MENU_RADIUS = 10.0
+pub let CONTROL_RADIUS = 6.0 // rows, buttons, fields and chips
+pub let SMALL_RADIUS = 4.0 // keycaps and small tiles
+pub let TRACK_RADIUS = 2.0
+pub let CONTROL = 28.0 // the height of anything that can be pressed, and an icon button's side
+pub let PANEL_PAD = 12 // inside a panel's edge
+
+// A panel's shadow, and how far it reaches past the panel up, to each side and down. The panel's surface needs that much room.
+pub let PANEL_SHADOW = SHADOW_OVERLAY
+pub let SHADOW_TOP = 20
+pub let SHADOW_SIDE = 32
+pub let SHADOW_BOTTOM = 44
+
+let THUMB_SHADOW = Shadow { blur: 3.0, y: 1.0, color: Color(0x00000080) }
+
+// How a panel comes and goes: in with a fade and an 8 point slide over about 150 ms, out with a fade alone over about 100 ms. Keep it
+// declared while `alpha` is above 0, so it's still there to fade. It asks for frames only while it moves.
+pub fn panelMotion(key: string, shown: bool): Appear {
+  let t = ease(key, shown, from: 0.0, pace: Duration.millis(if shown { 33 } else { 22 }))
+  return Appear { alpha: t, slide: if shown { 8.0 * (1.0 - t) } else { 0.0 } }
+}
+
+// Something floating: a fill, a 1px edge inside it, a highlight along its top, and a shadow. `pad` is inside the edge, as on the board.
+pub component Panel(
+  width: float,
+  height: Size = .Fit,
+  pad: int = PANEL_PAD,
+  padX: int? = None,
+  gap: int = 0,
+  direction: Direction = .Column,
+  alignX: Align = .Start,
+  alignY: Align = .Start,
+  border: Color = COLOR_EDGE, // red for a critical notification
+  shadow: Shadow = PANEL_SHADOW,
+  children: View,
+) {
+  Box(width: .Fixed(width), height: height, padX: (padX ?? pad) + 1, padY: pad + 1, gap: gap, direction: direction, alignX: alignX, alignY: alignY, background: COLOR_PANEL, border: border, radius: PANEL_RADIUS, shadow: shadow) {
+    Absolute(x: PANEL_RADIUS - 1.0, y: 1.0) {
+      Box(width: .Fixed(width - 2.0 * (PANEL_RADIUS - 1.0)), height: .Fixed(1.0), background: COLOR_SHEEN) {}
+    }
+    children()
+  }
+}
+
+// The fill behind a row, a chip or a bare control: the selection, the hover under the pointer, or nothing.
+pub fn rowFill(hovered: bool, selected: bool): Color {
+  return if selected { COLOR_HAIRLINE } else if hovered { COLOR_GLOW } else { COLOR_CLEAR }
+}
+
+// A row in a list, 28 tall when compact. Its contents take their colours from whether it's hovered. A disabled row has no hover.
+pub component ListRow(it: Interaction, selected: bool = false, disabled: bool = false, height: float = CONTROL, padX: int = 8, gap: int = 8, children: View) {
+  Box(height: .Fixed(height), padX: padX, gap: gap, alignY: .Center, background: rowFill(it.hovered && !disabled, selected), radius: CONTROL_RADIUS) {
+    children()
+  }
+}
+
+// A module on a bar, 24 tall: filled only while what it opens is open, with the hover under the pointer.
+pub component BarChip(it: Interaction, open: bool, width: Size = .Fit, padX: int = 8, gap: int = 6, children: View) {
+  Box(width: width, height: .Fixed(24.0), padX: padX, gap: gap, alignX: .Center, alignY: .Center, background: rowFill(it.hovered, open), radius: CONTROL_RADIUS) {
+    children()
+  }
+}
+
+// An outlined control is the sheen inside an edge, a ghost is bare, and a primary one is white. Each takes the hover, a press shows as the
+// selection, and a disabled one is faint and reacts to nothing.
+fn controlFill(kind: ButtonKind, it: Interaction, selected: bool, disabled: bool): Color {
+  let lit = !disabled && it.hovered
+  if selected || (lit && it.held) { return COLOR_HAIRLINE }
+  return match kind {
+    .Primary => if disabled { COLOR_RAISED } else if lit { COLOR_TEXT } else { COLOR_ACCENT }
+    .Outline => COLOR_SHEEN
+    .Ghost => if lit { COLOR_GLOW } else { COLOR_CLEAR }
+  }
+}
+
+fn controlInk(kind: ButtonKind, it: Interaction, selected: bool, disabled: bool, danger: bool = false): Color {
+  if disabled { return COLOR_FAINT }
+  if danger && !(kind is .Primary) { return COLOR_DANGER }
+  return match kind {
+    .Primary => if selected || it.held { COLOR_TEXT } else { COLOR_ON_ACCENT }
+    .Outline => COLOR_TEXT
+    .Ghost => if it.hovered || selected { COLOR_TEXT } else { COLOR_MUTED }
+  }
+}
+
+// The hover on an outlined control is over its sheen, inside its edge. The keyboard's focus is the focus colour's edge, whatever the kind.
+component Control(kind: ButtonKind, it: Interaction, selected: bool, disabled: bool, width: Size, padX: int, children: View) {
+  let edge = if it.focusVisible { COLOR_FOCUS } else if kind is .Outline { COLOR_EDGE } else { COLOR_CLEAR }
+  Box(width: width, height: .Fixed(CONTROL), background: controlFill(kind, it, selected, disabled), border: edge, radius: CONTROL_RADIUS) {
+    let glow = kind is .Outline && !selected && !disabled && it.hovered && !it.held
+    Box(padX: padX, gap: 6, alignX: .Center, alignY: .Center, background: if glow { COLOR_GLOW } else { COLOR_CLEAR }, radius: CONTROL_RADIUS) {
+      children()
+    }
+  }
+}
+
+// A square button with a 16 point icon, such as mute or close. `name` is what a test calls it. Returns whether it was clicked. For more,
+// such as acting on the press, pass an `interact()` made just before it.
+pub component IconButton(icon: IconName, kind: ButtonKind = .Outline, selected: bool = false, disabled: bool = false, glyph: float = 16.0, name: string = "", interaction: Interaction? = None): bool {
+  let it = interaction ?? interact(disabled: disabled, key: if name.isEmpty() { None } else { name })
+  it.describe(.Button, name, selected: selected, disabled: disabled)
+  Control(kind, it, selected, disabled, .Fixed(CONTROL), 0) {
+    Icon(icon, size: glyph, color: controlInk(kind, it, selected, disabled))
+  }
+  return it.clicked
+}
+
+// A button with a text label, in the body size, 13. A `danger` one, for what can't be undone, has red text.
+pub component TextButton(label: string, kind: ButtonKind = .Outline, disabled: bool = false, danger: bool = false, interaction: Interaction? = None): bool {
+  let it = interaction ?? interact(disabled: disabled, key: label)
+  it.describe(.Button, label, disabled: disabled)
+  Control(kind, it, selected: false, disabled: disabled, width: .Fit, padX: 12) {
+    Text(label, font: if kind is .Primary { .SansMedium(13) } else { .Sans(13) }, color: controlInk(kind, it, selected: false, disabled: disabled, danger: danger), lineHeight: 16)
+  }
+  return it.clicked
+}
+
+// A level, 4 tall: white on a hairline track. `dim` keeps it drawn but faint, as for a muted volume, and `danger` makes it red, as for a full
+// disk.
+pub component Level(fraction: float, dim: bool = false, danger: bool = false) {
+  let shown = if fraction < 0.0 { 0.0 } else if fraction > 1.0 { 1.0 } else { fraction }
+  Box(height: .Fixed(4.0), background: COLOR_HAIRLINE, radius: TRACK_RADIUS) {
+    Box(width: .Percent(shown), height: .Fixed(4.0), background: if danger { COLOR_DANGER } else if dim { COLOR_FAINT } else { COLOR_TEXT }, radius: TRACK_RADIUS) {}
+  }
+}
+
+// A settable level from 0 to 1, 28 tall, with a 14 point thumb at the end of the fill. A press anywhere on it jumps there, and the drag
+// follows the pointer anywhere until it's let go. Takes the value and returns the new one.
+pub component LevelSlider(value: float, dim: bool = false, disabled: bool = false, name: string = ""): float {
+  let it = interact(disabled: disabled, key: if name.isEmpty() { None } else { name })
+  let box = boxOf(it)
+  var next = value
+  if it.held && box.w > 0.0 { next = (mouseX() - box.x) / box.w }
+  next = if next < 0.0 { 0.0 } else if next > 1.0 { 1.0 } else { next }
+  let faint = dim || disabled
+  Box(height: .Fixed(CONTROL), alignY: .Center) {
+    Level(next, dim: faint)
+    if box.w > 0.0 {
+      Absolute(x: float(int(next * box.w + 0.5)) - 7.0, y: 7.0) {
+        Box(width: .Fixed(14.0), height: .Fixed(14.0), background: if faint { COLOR_FAINT } else { COLOR_ACCENT }, radius: 7.0, shadow: THUMB_SHADOW) {}
+      }
+    }
+  }
+  if describing() { it.describe(.Slider, name, value: "${next}", disabled: disabled) }
+  return next
+}
+
+// A number to read at a glance: 20 in the mono face, followed by its unit at 12 on the same baseline.
+pub component BigNumber(value: string, unit: string, color: Color = COLOR_TEXT, unitColor: Color = COLOR_MUTED) {
+  Box(width: .Fit, height: .Fit, alignY: .Baseline) {
+    Text(value, font: .Mono(20), color: color, lineHeight: 24)
+    Text(unit, font: .Mono(12), color: unitColor, lineHeight: 16)
+  }
+}
+
+// A row in a launcher with an icon slot, 44 tall unless it's the answer's, lit with the hover's glow while Enter would act on it. The pointer
+// and the arrow keys move the one lit row, so it takes `lit` rather than an `Interaction`.
+pub component LauncherRow(lit: bool, height: float = 44.0, children: View) {
+  Box(height: .Fixed(height), padX: 8, gap: 12, alignY: .Center, background: if lit { COLOR_GLOW } else { COLOR_CLEAR }, radius: CONTROL_RADIUS) {
+    children()
+  }
+}
+
+// A scrollbar with no track that floats over a `VirtualList`'s right edge, 6 wide and 3 in, which the pointer can take hold of: a press on the thumb drags it from where it was taken, and a press beside it brings its middle there. It's lit under the
+// pointer and while it's held. Put it in a box `width` across, at the top of the list's viewport; it's as tall as the viewport, and draws
+// nothing when the list fits. `name` keeps it apart from another and is what a test calls it.
+pub component OverlayThumb(list: VirtualList, width: float, name: string = "scrollbar") {
+  let length = list.thumbLength()
+  if length > 0.0 && list.viewport > 0.0 {
+    let grab = kept(key: "thumb grab ${name}")
+    // It clips to what it's over, as on the frame a window's resized it's placed by the list's last width.
+    Absolute(x: width - 10.0, y: 0.0, clip: true) {
+      let it = interact(key: "thumb ${name}")
+      let box = boxOf(it)
+      let start = list.thumbStart()
+      if it.pressed && box.h > 0.0 {
+        let at = mouseY() - box.y
+        grab.setFloat("from", to: if at >= start && at < start + length { at - start } else { length / 2.0 })
+      }
+      if it.held && box.h > length {
+        list.offset = (mouseY() - box.y - grab.float("from")) / (box.h - length) * list.maxOffset()
+        list.clamp()
+      }
+      let _ = grab.float("from")
+      if describing() { it.describe(.Slider, name, value: "${int(list.offset)}") }
+      Box(width: .Fixed(10.0), height: .Fixed(list.viewport)) {
+        Absolute(x: 1.0, y: list.thumbStart(), clip: true) {
+          Box(width: .Fixed(6.0), height: .Fixed(length), background: if it.held { Color(0xFFFFFF66) } else if it.hovered { Color(0xFFFFFF4D) } else { Color(0xFFFFFF33) }, radius: 3.0) {}
+        }
+      }
+    }
+  }
+}
+
+// A small ghost button, 20 square with a 14 point icon, for a card's corner, such as a notification's close. `name` is what a test calls it.
+pub component SmallIconButton(icon: IconName, name: string, interaction: Interaction? = None): bool {
+  let it = interaction ?? interact(key: name)
+  it.describe(.Button, name)
+  let lit = it.hovered
+  Box(width: .Fixed(20.0), height: .Fixed(20.0), alignX: .Center, alignY: .Center, background: if lit && it.held { COLOR_HAIRLINE } else if lit { COLOR_GLOW } else { COLOR_CLEAR }, radius: CONTROL_RADIUS) {
+    Icon(icon, size: 14.0, color: if lit { COLOR_TEXT } else { COLOR_MUTED })
+  }
+  return it.clicked
+}
+
+// A count on a chip: mono 11 on the hairline's fill, 16 tall, as on a notification that stands for several.
+pub component CountChip(count: int) {
+  Box(width: .Fit, height: .Fixed(16.0), padX: 5, alignY: .Center, background: COLOR_HAIRLINE, radius: SMALL_RADIUS) {
+    Text("${count}", font: .Mono(11), color: COLOR_TEXT, lineHeight: 14)
+  }
+}
+
+// The box a text field goes in, `height` tall: the ground's fill inside the edge, which is the focus colour while the field has the
+// keyboard, as every control shows it.
+pub component FieldFrame(focused: bool, width: Size = .Grow, height: float = 24.0, children: View) {
+  Box(width: width, height: .Fixed(height), padX: 8, alignY: .Center, background: COLOR_GROUND, border: if focused { COLOR_FOCUS } else { COLOR_EDGE }, radius: CONTROL_RADIUS, clipX: true) {
+    children()
+  }
+}

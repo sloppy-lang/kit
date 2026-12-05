@@ -1,0 +1,54 @@
+// A choice of one from a few, shown as what's chosen, with the rest in a list that drops down from it.
+import std/gooey.*
+import behave { popup, roving }
+
+let LIST_PAD = 4
+let MAX_ROWS = 8
+
+// A button showing the option that's chosen, which opens a list of them below it, or above where there's no room, at least as wide as
+// the button. Up or Down on the button opens it too; in the list Up and Down move, Enter or a click picks, and Esc or a press outside
+// closes it, back to the button. More than eight options scroll. Returns the option picked, by its place.
+pub component Select(name: string, options: List<string>, selected: int, width: Size = .Fit): int? {
+  var picked: int? = None
+  let p = popup(key: "select ${name}")
+  let it = interact(key: "select ${name}", focusable: true)
+  it.describe(.Button, name, value: options.get(selected) ?? "")
+  let rows = roving(count: options.length, key: "select rows ${name}", across: false, loop: false)
+  p.from(it)
+  if it.clicked || (it.focused && !p.isOpen() && keyPresses().any(k => k.key == .Down || k.key == .Up)) { p.toggle(from: it) }
+  if p.justOpened() {
+    rows.setCurrent(selected)
+    rows.focusCurrent()
+  }
+  let open = p.isOpen()
+  let edge = if it.focusVisible { COLOR_FOCUS } else { COLOR_EDGE }
+  Box(width: width, height: .Fixed(CONTROL), padLeft: 10, padRight: 8, gap: 8, alignY: .Center, background: if open || it.held { COLOR_HAIRLINE } else if it.hovered { COLOR_GLOW } else { COLOR_SHEEN }, border: edge, radius: CONTROL_RADIUS) {
+    Box(width: .Grow, height: .Fit) { Text(oneLine(options.get(selected) ?? ""), font: .Sans(13), color: COLOR_TEXT, lineHeight: 16, shorten: .End) }
+    Icon(.ChevronDown, size: 12.0, color: COLOR_MUTED)
+  }
+  if open {
+    let least = boxOf(it).w
+    let shown = options.length.min(MAX_ROWS)
+    let tall = float(shown) * CONTROL + float(2 * LIST_PAD)
+    Anchored(to: p.trigger(), gap: 4.0) {
+      let box = interact(key: "select list ${name}")
+      Box(width: .Fit, height: .Fixed(tall.min(float(surfaceHeight()) - 16.0)), pad: LIST_PAD, direction: .Column, background: COLOR_RAISED, border: COLOR_EDGE, radius: MENU_RADIUS, shadow: PANEL_SHADOW, clipY: true) {
+        Box(width: .Fixed(least.max(120.0) - float(2 * LIST_PAD) - 2.0), height: .Fit) {}
+        for i, option in options {
+          let row = rows.item(i, key: "option ${i}")
+          row.describe(.MenuItem, option, selected: i == selected)
+          if row.clicked {
+            picked = Some(i)
+            p.close()
+          }
+          Box(width: .Grow, height: .Fixed(CONTROL), padX: 8, gap: 8, alignY: .Center, background: rowFill(row.hovered || row.focused, selected: false), border: if row.focusVisible { COLOR_FOCUS } else { COLOR_CLEAR }, radius: CONTROL_RADIUS) {
+            Box(width: .Grow, height: .Fit) { Text(oneLine(option), font: .Sans(13), color: if i == selected { COLOR_TEXT } else { COLOR_MUTED }, lineHeight: 16, shorten: .End) }
+            Box(width: .Fixed(12.0), height: .Fixed(12.0)) { if i == selected { Icon(.Check, size: 12.0, color: COLOR_TEXT) } }
+          }
+        }
+      }
+      p.watch(box)
+    }
+  }
+  return picked
+}

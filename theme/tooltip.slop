@@ -1,0 +1,93 @@
+// The kit's tooltip: just a name, raised, in size 12 with a 6 radius, the edge and a small shadow. A tool shows it after the pointer has
+// rested for `TOOLTIP_DELAY`, on its own surface that takes no input.
+import std/gooey.*
+
+pub let TOOLTIP_DELAY = 0.5 // seconds
+pub let TOOLTIP_SHADOW = Shadow { blur: 12.0, y: 4.0, color: Color(0x00000066) }
+// How far the shadow reaches past the tooltip, below and to each side. A surface showing a tooltip needs this much room.
+pub let TOOLTIP_ROOM = 16
+
+// 4 above and below and 8 at the sides, inside the 1 point edge.
+pub component Tooltip(text: string) {
+  Box(width: .Fit, height: .Fit, padX: 9, padY: 5, background: COLOR_RAISED, border: COLOR_EDGE, radius: CONTROL_RADIUS, shadow: TOOLTIP_SHADOW) {
+    Text(text, font: .Sans(12), color: COLOR_TEXT, lineHeight: 16)
+  }
+}
+
+// A tooltip's width, computed rather than laid out, so its surface is in place on its first frame.
+pub fn tooltipWidth(text: string): int {
+  return textWidth(text, font: .Sans(12)) + 18
+}
+
+pub let TOOLTIP_HEIGHT = 26
+
+// The same tooltip inside a window, with its top left corner at (x, y), kept inside the window. `hint` is a key in the faint mono, or a
+// figure in the muted mono by passing `hintColor`.
+pub component TooltipAt(x: float, y: float, text: string, hint: string = "", hintColor: Color = COLOR_FAINT) {
+  let width = float(textWidth(text, font: .Sans(12)) + (if hint.isEmpty() { 0 } else { 8 + textWidth(hint, font: .Mono(11)) }) + 18)
+  let left = x.min(float(surfaceWidth()) - width - 4.0).max(4.0)
+  Absolute(x: left, y: y) {
+    Box(width: .Fit, height: .Fit, padX: 9, padY: 5, gap: 8, alignY: .Center, background: COLOR_RAISED, border: COLOR_EDGE, radius: CONTROL_RADIUS, shadow: TOOLTIP_SHADOW) {
+      Text(text, font: .Sans(12), color: COLOR_TEXT, lineHeight: 16)
+      if !hint.isEmpty() { Text(hint, font: .Mono(11), color: hintColor, lineHeight: 14) }
+    }
+  }
+}
+
+// The tooltip beside the box whose id is `to`, as an `Interaction`'s id: below it and centred on it, or above where there's no room
+// below, and kept inside the window, as `Anchored` places it.
+pub component TooltipBeside(to: int, text: string, hint: string = "", hintColor: Color = COLOR_FAINT) {
+  Anchored(to: to, side: .Below, align: .Center, gap: 6.0) {
+    Box(width: .Fit, height: .Fit, padX: 9, padY: 5, gap: 8, alignY: .Center, background: COLOR_RAISED, border: COLOR_EDGE, radius: CONTROL_RADIUS, shadow: TOOLTIP_SHADOW) {
+      Text(text, font: .Sans(12), color: COLOR_TEXT, lineHeight: 16)
+      if !hint.isEmpty() { Text(hint, font: .Mono(11), color: hintColor, lineHeight: 14) }
+    }
+  }
+}
+
+// Where the pointer is resting, for tooltips: one thing at a time, named by a key the caller chooses.
+// `warm` is until when a tooltip was just showing: resting on something else by then shows its tooltip at once, so going along a toolbar
+// shows each name as the pointer comes to it.
+pub mutable type Rest = { var key: string, var since: float, var warm: float }
+
+pub fn Rest.new(): Rest { return Rest { key: "", since: 0.0, warm: -1.0 } }
+
+// How long after a tooltip goes that the next one shows at once.
+pub let TOOLTIP_WARM = 0.6 // seconds
+
+// Whether the pointer has rested on `key` for `after` seconds. If not yet, asks for a frame at the moment it will have. Call it every frame
+// for each thing with a tooltip, passing whether it's hovered.
+pub fn Rest.on(self, key: string, hovered: bool, after: float = TOOLTIP_DELAY): bool {
+  if !hovered {
+    if self.key == key { self.key = "" }
+    return false
+  }
+  if self.key != key {
+    self.key = key
+    // Just after another tooltip, this one shows at once.
+    self.since = if frameTime() <= self.warm { frameTime() - after } else { frameTime() }
+  }
+  if frameTime() - self.since >= after {
+    self.warm = frameTime() + TOOLTIP_WARM
+    return true
+  }
+  wakeAt(self.since + after)
+  return false
+}
+
+// A tooltip for more than a name, beside the box whose id is `to`: `title` in the mono face, a line each, then `body` wrapping in the
+// muted 12, as the signature and the documentation of what's under the pointer. It's as wide as the widest of those, up to `most` or the
+// window less 8 each side, and below what it's about, or above where there's no room, kept in the window, as `Anchored` places it.
+pub component HintCard(to: int, title: string, body: string = "", most: float = 560.0) {
+  let lines = title.split("\n").take(6)
+  var widest = 0
+  for line in lines { widest = widest.max(textWidth(line, font: .Mono(12))) }
+  for line in body.split("\n") { widest = widest.max(textWidth(line, font: .Sans(12))) }
+  let width = (float(widest) + 20.0).min(most).min(float(surfaceWidth()) - 16.0).round()
+  Anchored(to: to, side: .Below, align: .Start, gap: 4.0) {
+    Box(width: .Fixed(width), height: .Fit, padX: 9, padY: 6, gap: 4, direction: .Column, background: COLOR_RAISED, border: COLOR_EDGE, radius: CONTROL_RADIUS, shadow: TOOLTIP_SHADOW) {
+      for line in lines { Text(line, font: .Mono(12), color: COLOR_TEXT, lineHeight: 18, shorten: .End) }
+      if !body.isEmpty() { Paragraph(body, font: .Sans(12), color: COLOR_MUTED, lineHeight: 16) }
+    }
+  }
+}
